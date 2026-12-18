@@ -1,0 +1,47 @@
+server:
+  port: ${SERVER_PORT:8186}
+
+spring:
+  application:
+    name: product-service
+
+  datasource:
+    url: jdbc:mysql://${MYSQL_HOST:localhost}:${MYSQL_PORT:3308}/product_db?createDatabaseIfNotExist=true&useSSL=false&allowPublicKeyRetrieval=true
+    username: ${MYSQL_USER:root}
+    password: ${MYSQL_PASSWORD:root}
+    driver-class-name: com.mysql.cj.jdbc.Driver
+
+  jpa:
+    hibernate:
+      ddl-auto: update
+    show-sql: true
+    properties:
+      hibernate:
+        format_sql: true
+        # Prevents N+1 on paginated listings when loading product images alongside Page<ProductEntity>
+        default_batch_fetch_size: 20
+
+  servlet:
+    multipart:
+      max-file-size: 10MB
+      max-request-size: 10MB
+
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6380}
+
+  cache:
+    type: redis
+
+app:
+  files:
+    storage-provider: ${IMAGE_STORAGE_PROVIDER:LOCAL}
+    upload-dir: ${IMAGE_UPLOAD_DIR:./uploads/products}
+    cdn-base-url: ${IMAGE_CDN_BASE_URL:}
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,caches,prometheus

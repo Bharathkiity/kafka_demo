@@ -1,0 +1,1128 @@
+{
+  "info": {
+    "name": "ShopSphere E-Commerce Microservices — Complete Guided Flow (Gateway + Stages A-D)",
+    "_postman_id": "a9c4b9e2-2f61-4d7c-9c74-kafka-demo-2026",
+    "description": "### ShopSphere Microservices End-to-End Postman Guide\n\n**Before You Start:**\n1. Run `docker compose up -d --build` in `c:\\Spring_Microservice\\kafka-ecommerce-demo` (wait until `docker compose ps` shows all containers healthy/running).\n2. Open companion inspection tools side by side:\n   - **Kafka UI**: http://localhost:8085 (Topics, Partitions, Offsets, Consumer Group Lag)\n   - **MySQL Workbench**: `127.0.0.1:3308` (`root` / `root`) -> schemas: `auth_db`, `product_db`, `cart_db`, `order_db`, `payment_db`, `inventory_db`, `notification_db`\n   - **Redis CLI**: `docker exec -it kafka-demo-redis redis-cli` then run `KEYS \"*\"` or `TTL \"shop-products::LAPTOP-101\"`\n   - **Prometheus / Grafana**: http://localhost:9091/targets and http://localhost:3002 (`admin` / `admin`)\n\n**What This Collection Covers (in story order):**\n- **Folder 1 (ShopSphere E2E via API Gateway :8088):** Auth/JWT, `X-Correlation-Id`, Redis Cache-Aside (`5m` TTL) + SQL Indexes, RBAC `403`, Cart CRUD, `Idempotency-Key` replay protection, Saga `ORDER_CONFIRMED` -> Cart Auto-Clear, Pagination, Token Refresh & Logout.\n- **Folder 2 (Admin RBAC & Cache Update/Evict):** `ADMIN` token -> Create -> `PATCH` (`@CachePut`) -> `DELETE` (`@CacheEvict`).\n- **Folder 3 (Stages A-D Deep Dive):** Transactional Outbox (`PENDING -> SENT`), Saga Compensation (`ORDER_CANCELLED -> REFUNDED`), Resilience4j (`@Retry` -> `@CircuitBreaker` -> `@Bulkhead`), Non-blocking `@RetryableTopic` (`retry-0/1/2 -> dlt`) & Poison-Pill DLT, Inventory `@Cacheable` (`60s` TTL), and `N+1` vs `JOIN FETCH` SQL count comparison.\n- **Folder 4 (Fault Tolerance, Rate Limit & Observability):** Actuator routes, Prometheus metrics, Circuit Breaker & Bulkhead state, Rate Limiting (`429`) test instructions.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    { "key": "gatewayUrl", "value": "http://localhost:8088" },
+    { "key": "orderBaseUrl", "value": "http://localhost:8181" },
+    { "key": "inventoryBaseUrl", "value": "http://localhost:8182" },
+    { "key": "notificationBaseUrl", "value": "http://localhost:8183" },
+    { "key": "paymentBaseUrl", "value": "http://localhost:8184" },
+    { "key": "jwtToken", "value": "" },
+    { "key": "adminToken", "value": "" },
+    { "key": "refreshToken", "value": "" },
+    { "key": "userId", "value": "" },
+    { "key": "idempotencyKey", "value": "idem-laptop-order-001" },
+    { "key": "gatewayOrderId", "value": "" },
+    { "key": "lastOrderId", "value": "" },
+    { "key": "lastPaymentId", "value": "" },
+    { "key": "failedOrderId", "value": "" },
+    { "key": "nextScrollId", "value": "" }
+  ],
+  "item": [
+    {
+      "name": "1. ShopSphere E2E Customer Journey (via API Gateway :8088)",
+      "description": "Run requests 01 through 17 in order. Every request enters through API Gateway (:8088), which validates JWT tokens, enforces RBAC, injects X-User-Id/X-User-Roles, applies per-IP Rate Limiting (50 req/s), and stamps X-Correlation-Id for tracing.",
+      "item": [
+        {
+          "name": "01. Register Customer (Public Route via Gateway)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Created 201 (or re-run login if already registered)', function () {",
+                  "  pm.expect([201, 409]).to.include(pm.response.code);",
+                  "});",
+                  "pm.test('X-Correlation-Id header returned by Gateway', function () {",
+                  "  pm.response.to.have.header('X-Correlation-Id');",
+                  "});",
+                  "if (pm.response.code === 201) {",
+                  "  var json = pm.response.json();",
+                  "  pm.collectionVariables.set('jwtToken', json.accessToken);",
+                  "  pm.collectionVariables.set('refreshToken', json.refreshToken);",
+                  "  pm.collectionVariables.set('userId', json.userId);",
+                  "}"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"fullName\": \"Priya Sharma\",\n  \"email\": \"priya@shopsphere.dev\",\n  \"password\": \"Secret@123\",\n  \"role\": \"USER\"\n}"
+            },
+            "url": { "raw": "{{gatewayUrl}}/api/v1/auth/register", "host": ["{{gatewayUrl}}"], "path": ["api", "v1", "auth", "register"] },
+            "description": "**What happens:**\n1. `CorrelationAndRateLimitFilter` generates `X-Correlation-Id` (e.g., `CORR-XXXXXXXX`) and checks rate limit (`50 req/s`).\n2. `JwtAuthGatewayFilter` allows `/api/v1/auth/**` publicly without a token.\n3. `auth-service:8185` hashes the password with BCrypt, saves the user in `auth_db.users`, issues a signed HMAC-SHA256 JWT `accessToken` + persistent `refreshToken`, and stores the refresh token in `auth_db.refresh_tokens`.\n\n**Check in MySQL (`3308`):** `SELECT user_id, email, role FROM auth_db.users;`"
+          }
+        },
+        {
+          "name": "02. Login Customer (Get Fresh Access + Refresh JWT)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Status 200 OK', () => pm.response.to.have.status(200));",
+                  "var json = pm.response.json();",
+                  "pm.collectionVariables.set('jwtToken', json.accessToken);",
+                  "pm.collectionVariables.set('refreshToken', json.refreshToken);",
+                  "pm.collectionVariables.set('userId', json.userId);",
+                  "pm.test('JWT + RefreshToken received', () => {",
+                  "  pm.expect(json.accessToken).to.be.a('string').and.not.empty;",
+                  "  pm.expect(json.refreshToken).to.be.a('string').and.not.empty;",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"priya@shopsphere.dev\",\n  \"password\": \"Secret@123\"\n}"
+            },
+            "url": { "raw": "{{gatewayUrl}}/api/v1/auth/login", "host": ["{{gatewayUrl}}"], "path": ["api", "v1", "auth", "login"] },
+            "description": "**What happens:** Verifies BCrypt password hash against `auth_db.users` and returns fresh `accessToken` + `refreshToken`, saved automatically to Postman collection variables (`{{jwtToken}}`, `{{refreshToken}}`, `{{userId}}`)."
+          }
+        },
+        {
+          "name": "03. Get Customer Profile (Gateway Extracts X-User-Id from JWT)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Status 200 OK', () => pm.response.to.have.status(200));",
+                  "pm.test('Profile email matches', () => pm.expect(pm.response.json().email).to.eql('priya@shopsphere.dev'));"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [{ "key": "Authorization", "value": "Bearer {{jwtToken}}" }],
+            "url": { "raw": "{{gatewayUrl}}/api/v1/users/me", "host": ["{{gatewayUrl}}"], "path": ["api", "v1", "users", "me"] },
+            "description": "**What happens:**\n1. `JwtAuthGatewayFilter` validates the `Bearer` signature using `app.jwt.secret`.\n2. It extracts `subject` (`userId`), `email`, and `role` from claims and injects trusted downstream headers `X-User-Id`, `X-User-Email`, `X-User-Roles`.\n3. `auth-service` reads `X-User-Id` and returns your profile without parsing JWT again.\n\n**Negative test to try:** Remove the `Authorization` header and send -> Gateway blocks at edge with **401 Unauthorized**!"
+          }
+        },
+        {
+          "name": "04. Add Shipping Address (auth_db.addresses)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Address created 201', () => pm.response.to.have.status(201));"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Authorization", "value": "Bearer {{jwtToken}}" },
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"street\": \"42 MG Road, Indiranagar\",\n  \"city\": \"Bengaluru\",\n  \"state\": \"KA\",\n  \"postalCode\": \"560038\"\n}"
+            },
+            "url": { "raw": "{{gatewayUrl}}/api/v1/users/me/addresses", "host": ["{{gatewayUrl}}"], "path": ["api", "v1", "users", "me", "addresses"] },
+            "description": "**What happens:** Persists shipping address for `{{userId}}` in `auth_db.addresses`.\n\n**Check in MySQL:** `SELECT * FROM auth_db.addresses;`"
+          }
+        },
+        {
+          "name": "05. Browse Products Paginated + Indexed + Sorted (Public)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Status 200 OK', () => pm.response.to.have.status(200));",
+                  "pm.test('Returns paginated Page<ProductDto>', () => {",
+                  "  var json = pm.response.json();",
+                  "  pm.expect(json.content).to.be.an('array');",
+                  "  pm.expect(json).to.have.property('totalElements');",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "url": {
+              "raw": "{{gatewayUrl}}/api/v1/products?category=Accessories&page=0&size=5&sort=price,asc",
+              "host": ["{{gatewayUrl}}"],
+              "path": ["api", "v1", "products"],
+              "query": [
+                { "key": "category", "value": "Accessories" },
+                { "key": "page", "value": "0" },
+                { "key": "size", "value": "5" },
+                { "key": "sort", "value": "price,asc" }
+              ]
+            },
+            "description": "**API Optimization Pattern (Pagination + Filtering + SQL Indexing):**\n- Public `GET /api/v1/products` bypasses JWT check on Gateway so shoppers browse without logging in.\n- Uses `Pageable` (`page=0&size=5&sort=price,asc`) instead of returning 1M rows. Seeded `Accessories` products (`MOUSE-202` $25, `KEYBOARD-303` $80) come back sorted by price ascending.\n- `product_db.products` defines `@Index(name=\"idx_products_category_active\", columnList=\"category, active\")` and `idx_products_price` so MySQL avoids full-table scans (`EXPLAIN` shows `ref`/`range`).\n\n**Check latency:** Compare response time & inspect SQL via `docker logs product-service`."
+          }
+        },
+        {
+          "name": "05b. Dynamic Search & Price Range Filter (JPA Specification + PaginatedResponse)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Status 200 OK', () => pm.response.to.have.status(200));",
+                  "pm.test('Returns custom PaginatedResponse with items', () => {",
+                  "  var json = pm.response.json();",
+                  "  pm.expect(json.items).to.be.an('array');",
+                  "  pm.expect(json).to.have.property('firstPage');",
+                  "  pm.expect(json).to.have.property('lastPage');",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "url": {
+              "raw": "{{gatewayUrl}}/api/v1/products/search?keyword=keyboard&category=Accessories&minPrice=50&maxPrice=150&page=0&size=5&sort=price,asc",
+              "host": ["{{gatewayUrl}}"],
+              "path": ["api", "v1", "products", "search"],
+              "query": [
+                { "key": "keyword", "value": "keyboard" },
+                { "key": "category", "value": "Accessories" },
+                { "key": "minPrice", "value": "50" },
+                { "key": "maxPrice", "value": "150" },
+                { "key": "page", "value": "0" },
+                { "key": "size", "value": "5" },
+                { "key": "sort", "value": "price,asc" }
+              ]
+            },
+            "description": "**JPA Specification Dynamic Query:**\nBuilds optional `WHERE` predicates (`active = 1`, `category`, `price BETWEEN 50 AND 150`, `name/description LIKE '%keyboard%'`) via `ProductSpecification.build(...)` + `Pageable` -> custom `PaginatedResponse` DTO.\n`default_batch_fetch_size: 20` prevents N+1 when reading `product.getImages()`!"
+          }
+        },
+        {
+          "name": "05c. Cursor-Based Infinite Scroll (Spring Data ScrollPosition / No OFFSET)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Status 200 OK', () => pm.response.to.have.status(200));",
+                  "var json = pm.response.json();",
+                  "pm.test('Returns ScrollResponse window', () => {",
+                  "  pm.expect(json.items).to.be.an('array');",
+                  "  pm.expect(json).to.have.property('hasNext');",
+                  "});",
+                  "if (json.hasNext && json.nextScrollId) {",
+                  "  pm.collectionVariables.set('nextScrollId', json.nextScrollId);",
+                  "  console.log('Saved nextScrollId for next scroll chunk:', json.nextScrollId);",
+                  "} else {",
+                  "  pm.collectionVariables.set('nextScrollId', '');",
+                  "  console.log('Reached end of catalog! Cleared nextScrollId so next click starts from top.');",
+                  "}"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "url": {
+              "raw": "{{gatewayUrl}}/api/v1/products/scroll?size=2&sortBy=price&direction=ASC&scrollId={{nextScrollId}}",
+              "host": ["{{gatewayUrl}}"],
+              "path": ["api", "v1", "products", "scroll"],
+              "query": [
+                { "key": "size", "value": "2" },
+                { "key": "sortBy", "value": "price" },
+                { "key": "direction", "value": "ASC" },
+                { "key": "scrollId", "value": "{{nextScrollId}}" }
+              ]
+            },
+            "description": "**Cursor-Based Infinite Scroll (Spring Data `KeysetScrollPosition`):**\nClick **Send** repeatedly (3 times)!\n1. Click 1 (`scrollId=` empty): fetches first 2 cheapest products (`MOUSE-202`, `KEYBOARD-303`), saves `nextScrollId`.\n2. Click 2 (`scrollId={{nextScrollId}}`): Hibernate queries `WHERE (price > 80) OR (price = 80 AND id > ...)` — **ZERO `OFFSET` scanning and ZERO `SELECT COUNT(*)`!**\n3. Click 3: hits end (`hasNext: false`), resets `nextScrollId` so Click 4 starts from top again."
+          }
+        },
+        {
+          "name": "06. Get Product Details (RUN 2x -> Test Redis Cache-Aside + 5m TTL)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Status 200 OK', () => pm.response.to.have.status(200));",
+                  "console.log('Product lookup responseTimeMs =', pm.response.responseTime);"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "url": { "raw": "{{gatewayUrl}}/api/v1/products/LAPTOP-101", "host": ["{{gatewayUrl}}"], "path": ["api", "v1", "products", "LAPTOP-101"] },
+            "description": "**Redis Cache-Aside Working Flow (`@Cacheable(value=\"shop-products\", key=\"#productId\")`):**\n1. **1st Call (Cache Miss):** `product-service` checks Redis key `shop-products::LAPTOP-101` -> not found -> queries `product_db.products` -> stores JSON in Redis with **TTL = 5 minutes** (`Duration.ofMinutes(5)`).\n   - Log: `CACHE MISS -> querying product_db for productId=LAPTOP-101`\n2. **2nd Call (Cache Hit):** Served directly from Redis RAM! **Zero SQL queries hit MySQL.** Notice faster `responseTimeMs` in Postman Console.\n\n**Verify inside Redis Container:**\n```powershell\ndocker exec kafka-demo-redis redis-cli GET \"shop-products::LAPTOP-101\"\ndocker exec kafka-demo-redis redis-cli TTL \"shop-products::LAPTOP-101\"\n```"
+          }
+        },
+        {
+          "name": "07. Security RBAC Check: USER Calls Admin Create Product (Expect 403)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('RBAC blocks non-ADMIN user with 403 Forbidden', () => {",
+                  "  pm.response.to.have.status(403);",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Authorization", "value": "Bearer {{jwtToken}}" },
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"productId\": \"UNAUTH-1\",\n  \"name\": \"Blocked Product\",\n  \"description\": \"Should be rejected by Gateway RBAC\",\n  \"category\": \"Electronics\",\n  \"price\": 99.00\n}"
+            },
+            "url": { "raw": "{{gatewayUrl}}/api/v1/products", "host": ["{{gatewayUrl}}"], "path": ["api", "v1", "products"] },
+            "description": "**What happens:** `JwtAuthGatewayFilter` checks `role` claim (`USER`) on write operations to `/api/v1/products/**` (`POST`/`PATCH`/`DELETE`) and immediately rejects with **403 Forbidden** before reaching `product-service`."
+          }
+        },
+        {
+          "name": "08. Add 2x LAPTOP-101 to Cart (cart_db.cart_items)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Status 200 OK', () => pm.response.to.have.status(200));",
+                  "pm.test('Cart grandTotal >= 2000', () => {",
+                  "  pm.expect(pm.response.json().grandTotal).to.be.at.least(2000);",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Authorization", "value": "Bearer {{jwtToken}}" },
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"productId\": \"LAPTOP-101\",\n  \"quantity\": 2,\n  \"unitPrice\": 1000.00\n}"
+            },
+            "url": { "raw": "{{gatewayUrl}}/api/v1/cart/items", "host": ["{{gatewayUrl}}"], "path": ["api", "v1", "cart", "items"] },
+            "description": "**What happens:** Gateway validates JWT -> injects `X-User-Id` -> `cart-service:8187` upserts item in `cart_db.cart_items` and computes `grandTotal`."
+          }
+        },
+        {
+          "name": "09. Update Cart Item Quantity (PATCH -> quantity = 2)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Status 200 OK', () => pm.response.to.have.status(200));"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "PATCH",
+            "header": [
+              { "key": "Authorization", "value": "Bearer {{jwtToken}}" },
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"quantity\": 2\n}"
+            },
+            "url": { "raw": "{{gatewayUrl}}/api/v1/cart/items/LAPTOP-101", "host": ["{{gatewayUrl}}"], "path": ["api", "v1", "cart", "items", "LAPTOP-101"] },
+            "description": "**What happens:** Demonstrates partial update (`PATCH`) on `/api/v1/cart/items/{productId}`."
+          }
+        },
+        {
+          "name": "10. View Shopping Cart",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Cart has items', () => pm.expect(pm.response.json().items.length).to.be.above(0));"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [{ "key": "Authorization", "value": "Bearer {{jwtToken}}" }],
+            "url": { "raw": "{{gatewayUrl}}/api/v1/cart", "host": ["{{gatewayUrl}}"], "path": ["api", "v1", "cart"] },
+            "description": "**What happens:** Fetches active cart items for `{{userId}}` from `cart_db`."
+          }
+        },
+        {
+          "name": "11. Place Order via Gateway WITH Idempotency-Key (Expect 202 Accepted)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('First order returns 202 Accepted (or 200 if key reused)', () => {",
+                  "  pm.expect([200, 202]).to.include(pm.response.code);",
+                  "});",
+                  "pm.test('X-Correlation-Id propagated end-to-end', () => {",
+                  "  pm.response.to.have.header('X-Correlation-Id');",
+                  "});",
+                  "var json = pm.response.json();",
+                  "if (json && json.orderId) {",
+                  "  pm.collectionVariables.set('gatewayOrderId', json.orderId);",
+                  "  pm.collectionVariables.set('lastOrderId', json.orderId);",
+                  "}"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Authorization", "value": "Bearer {{jwtToken}}" },
+              { "key": "Idempotency-Key", "value": "{{idempotencyKey}}" },
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"productId\": \"LAPTOP-101\",\n  \"quantity\": 2\n}"
+            },
+            "url": { "raw": "{{gatewayUrl}}/api/v1/orders", "host": ["{{gatewayUrl}}"], "path": ["api", "v1", "orders"] },
+            "description": "**Full Production Pattern Firing Here:**\n1. **Idempotency-Key (`{{idempotencyKey}}`)**: Checks `order_db.orders.idempotency_key` before inserting -> stops double-clicks/mobile network retries.\n2. **Transactional Outbox (`@Transactional`)**: Saves `orders`, `order_items`, and `outbox_events` (`ORDER_CREATED`, status `PENDING`) in **ONE MySQL ACID transaction** — no dual-write bug!\n3. **Async 202 Accepted**: Returns immediately (`PAYMENT_PENDING`) without blocking the HTTP thread for downstream payment/inventory.\n4. **Outbox -> Kafka -> Saga**: Within ~1s, `OutboxRelayScheduler` publishes `ORDER_CREATED` to `order-events` (key = `orderId`) -> `payment-service` charges `$2000` -> emits `PAYMENT_COMPLETED` -> `OrderSagaOrchestrator` queues `RESERVE_STOCK` -> `inventory-service` reserves stock atomically & evicts Redis cache -> `OrderSagaOrchestrator` confirms order & publishes `ORDER_CONFIRMED` -> `notification-service` logs email AND `cart-service` (`cart-group`) clears your cart!\n\n*(Tip: Change `idempotencyKey` variable if re-running a brand-new order test.)*"
+          }
+        },
+        {
+          "name": "12. Replay SAME Order + Idempotency-Key (Expect 200 OK, NO Duplicate!)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Duplicate replay returns 200 OK instead of 202', () => pm.response.to.have.status(200));",
+                  "var json = pm.response.json();",
+                  "pm.test('Returns EXACT same orderId — zero duplicate order/payment!', () => {",
+                  "  pm.expect(json.orderId).to.eql(pm.collectionVariables.get('gatewayOrderId'));",
+                  "  pm.expect(json.note).to.include('Idempotent replay');",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Authorization", "value": "Bearer {{jwtToken}}" },
+              { "key": "Idempotency-Key", "value": "{{idempotencyKey}}" },
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"productId\": \"LAPTOP-101\",\n  \"quantity\": 2\n}"
+            },
+            "url": { "raw": "{{gatewayUrl}}/api/v1/orders", "host": ["{{gatewayUrl}}"], "path": ["api", "v1", "orders"] },
+            "description": "**Idempotency Verification:** Simulates flaky 4G mobile client or user double-clicking 'Buy Now'. Because `Idempotency-Key` matches `order_db.orders.idempotency_key`, `order-service` returns **200 OK** with the exact same `orderId` and creates **zero** duplicate orders or payments!"
+          }
+        },
+        {
+          "name": "13. Check Order Status via Gateway (Wait ~2s -> Expect CONFIRMED)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Status 200 OK', () => pm.response.to.have.status(200));",
+                  "pm.test('Saga reached CONFIRMED', () => pm.expect(pm.response.json().status).to.eql('CONFIRMED'));"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [{ "key": "Authorization", "value": "Bearer {{jwtToken}}" }],
+            "url": { "raw": "{{gatewayUrl}}/api/v1/orders/{{gatewayOrderId}}/status", "host": ["{{gatewayUrl}}"], "path": ["api", "v1", "orders", "{{gatewayOrderId}}", "status"] },
+            "description": "**What to observe:** Wait ~2 seconds after Request 11 and run this. `status` has progressed `PAYMENT_PENDING -> INVENTORY_PENDING -> CONFIRMED`, and `publishStatus` is `PUBLISHED` (`outbox_events.status = SENT`)."
+          }
+        },
+        {
+          "name": "14. Verify Cart Auto-Cleared via Kafka ORDER_CONFIRMED Event (cart-group)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Cart was automatically cleared by CartOrderConsumer!', () => {",
+                  "  pm.expect(pm.response.json().items.length).to.eql(0);",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [{ "key": "Authorization", "value": "Bearer {{jwtToken}}" }],
+            "url": { "raw": "{{gatewayUrl}}/api/v1/cart", "host": ["{{gatewayUrl}}"], "path": ["api", "v1", "cart"] },
+            "description": "**Choreography Event Fan-Out:** Multiple consumer groups read `order-events` independently! When `OrderSagaOrchestrator` published `ORDER_CONFIRMED`, BOTH `notification-group` (email log) AND `cart-group` (`CartOrderConsumer`) processed it independently to clear `{{userId}}`'s cart."
+          }
+        },
+        {
+          "name": "15. Customer Order History Paginated (/api/v1/orders/paged)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Status 200 OK', () => pm.response.to.have.status(200));",
+                  "pm.test('Returns customer paged orders', () => pm.expect(pm.response.json().content).to.be.an('array'));"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [{ "key": "Authorization", "value": "Bearer {{jwtToken}}" }],
+            "url": {
+              "raw": "{{gatewayUrl}}/api/v1/orders/paged?page=0&size=5&sort=createdAt,desc",
+              "host": ["{{gatewayUrl}}"],
+              "path": ["api", "v1", "orders", "paged"],
+              "query": [
+                { "key": "page", "value": "0" },
+                { "key": "size", "value": "5" },
+                { "key": "sort", "value": "createdAt,desc" }
+              ]
+            },
+            "description": "**What happens:** Uses `X-User-Id` from Gateway + Spring Data `Pageable` to fetch only this customer's orders efficiently (`LIMIT 5`)."
+          }
+        },
+        {
+          "name": "16. Refresh JWT Token (/api/v1/auth/refresh)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Status 200 OK', () => pm.response.to.have.status(200));",
+                  "var json = pm.response.json();",
+                  "if (json && json.accessToken) {",
+                  "  pm.collectionVariables.set('jwtToken', json.accessToken);",
+                  "  pm.collectionVariables.set('refreshToken', json.refreshToken);",
+                  "}"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": { "mode": "raw", "raw": "{\n  \"refreshToken\": \"{{refreshToken}}\"\n}" },
+            "url": { "raw": "{{gatewayUrl}}/api/v1/auth/refresh", "host": ["{{gatewayUrl}}"], "path": ["api", "v1", "auth", "refresh"] },
+            "description": "**What happens:** Validates the refresh token in `auth_db.refresh_tokens`, checks expiry/revocation, and issues a rotated JWT access/refresh pair."
+          }
+        },
+        {
+          "name": "17. Logout & Revoke Refresh Token (/api/v1/auth/logout)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Logout 200 OK', () => pm.response.to.have.status(200));"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": { "mode": "raw", "raw": "{\n  \"refreshToken\": \"{{refreshToken}}\"\n}" },
+            "url": { "raw": "{{gatewayUrl}}/api/v1/auth/logout", "host": ["{{gatewayUrl}}"], "path": ["api", "v1", "auth", "logout"] },
+            "description": "**What happens:** Marks `revoked = true` in `auth_db.refresh_tokens` so stolen refresh tokens cannot mint new JWTs. (Run Request 02 anytime to log back in.)"
+          }
+        }
+      ]
+    },
+    {
+      "name": "2. Admin Product RBAC & Cache Update/Evict (via Gateway :8088)",
+      "description": "Demonstrates role-based access control (`ADMIN`) plus Redis `@CachePut` and `@CacheEvict`.",
+      "item": [
+        {
+          "name": "18. Register ADMIN User (Saves adminToken)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Admin registered (201 or 409 if already exists)', () => {",
+                  "  pm.expect([201, 409]).to.include(pm.response.code);",
+                  "});",
+                  "if (pm.response.code === 201) {",
+                  "  pm.collectionVariables.set('adminToken', pm.response.json().accessToken);",
+                  "}"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"fullName\": \"ShopSphere Admin\",\n  \"email\": \"admin@shopsphere.dev\",\n  \"password\": \"Admin@123\",\n  \"role\": \"ADMIN\"\n}"
+            },
+            "url": { "raw": "{{gatewayUrl}}/api/v1/auth/register", "host": ["{{gatewayUrl}}"], "path": ["api", "v1", "auth", "register"] },
+            "description": "Registers an `ADMIN` user and stores `{{adminToken}}`."
+          }
+        },
+        {
+          "name": "19. Admin Login (Fallback if Admin Already Registered)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Status 200 OK', () => pm.response.to.have.status(200));",
+                  "pm.collectionVariables.set('adminToken', pm.response.json().accessToken);"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"admin@shopsphere.dev\",\n  \"password\": \"Admin@123\"\n}"
+            },
+            "url": { "raw": "{{gatewayUrl}}/api/v1/auth/login", "host": ["{{gatewayUrl}}"], "path": ["api", "v1", "auth", "login"] },
+            "description": "Logs in as `admin@shopsphere.dev` to refresh `{{adminToken}}`."
+          }
+        },
+        {
+          "name": "20. Admin Create Product (Expect 201 Created + CachePut)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('ADMIN allowed -> 201 Created', () => pm.response.to.have.status(201));"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Authorization", "value": "Bearer {{adminToken}}" },
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"productId\": \"WEBCAM-606\",\n  \"name\": \"4K Streaming Webcam\",\n  \"description\": \"Auto-focus HDR USB-C webcam\",\n  \"category\": \"Accessories\",\n  \"price\": 129.99\n}"
+            },
+            "url": { "raw": "{{gatewayUrl}}/api/v1/products", "host": ["{{gatewayUrl}}"], "path": ["api", "v1", "products"] },
+            "description": "**What happens:** `JwtAuthGatewayFilter` allows `POST /api/v1/products` because `role = ADMIN`. `ProductService.createProduct` saves to `product_db.products` AND warms Redis cache via `@CachePut(value=\"shop-products\", key=\"#result.productId\")` (`shop-products::WEBCAM-606`)."
+          }
+        },
+        {
+          "name": "20b. Admin Upload Product Image (MultipartFile -> FileMetaData in DB)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Authorization", "value": "Bearer {{adminToken}}" }],
+            "body": {
+              "mode": "formdata",
+              "formdata": [
+                { "key": "file", "type": "file", "src": "", "description": "Select any .png/.jpg/.webp file in Postman before clicking Send!" }
+              ]
+            },
+            "url": { "raw": "{{gatewayUrl}}/api/v1/products/WEBCAM-606/images", "host": ["{{gatewayUrl}}"], "path": ["api", "v1", "products", "WEBCAM-606", "images"] },
+            "description": "**Image Storage Pattern (`MultipartFile` + `FileMetaData`):**\n1. Open **Body -> form-data -> file -> Select Files** and pick any `.png`/`.jpg` image.\n2. `ImageStorageService` stores the binary file on disk/cloud (S3/Cloudinary) with a unique `objectKey`.\n3. Saves lightweight `FileMetaData` (`objectKey`, `imageUrl`, `sizeBytes`, `storageProvider`) in `product_db.product_file_metadata` and refreshes Redis cache (`@CachePut`).\n4. Click the returned `/api/v1/products/images/...` URL in Postman to view the image!"
+          }
+        },
+        {
+          "name": "21. Admin Update Product Price (PATCH -> Redis @CachePut Prevents Stale Cache)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Updated 200 OK', () => pm.response.to.have.status(200));",
+                  "pm.test('New price reflected', () => pm.expect(pm.response.json().price).to.eql(149.99));"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "PATCH",
+            "header": [
+              { "key": "Authorization", "value": "Bearer {{adminToken}}" },
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"price\": 149.99\n}"
+            },
+            "url": { "raw": "{{gatewayUrl}}/api/v1/products/WEBCAM-606", "host": ["{{gatewayUrl}}"], "path": ["api", "v1", "products", "WEBCAM-606"] },
+            "description": "**Preventing Stale Cache:** Updates price in MySQL AND immediately refreshes `shop-products::WEBCAM-606` in Redis via `@CachePut`."
+          }
+        },
+        {
+          "name": "22. Admin Delete Product (DELETE -> Redis @CacheEvict)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Soft-deleted & evicted -> 204 No Content', () => pm.response.to.have.status(204));"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [{ "key": "Authorization", "value": "Bearer {{adminToken}}" }],
+            "url": { "raw": "{{gatewayUrl}}/api/v1/products/WEBCAM-606", "host": ["{{gatewayUrl}}"], "path": ["api", "v1", "products", "WEBCAM-606"] },
+            "description": "**What happens:** Soft-deletes `WEBCAM-606` (`active=false`) in MySQL and deletes `shop-products::WEBCAM-606` from Redis via `@CacheEvict`."
+          }
+        }
+      ]
+    },
+    {
+      "name": "3. Stages A-D Deep Dive (Outbox, Saga Compensation, Retry/DLT, CB, N+1)",
+      "description": "Direct microservice deep dive (ports 8181-8184) to inspect Outbox, Saga compensation, Kafka partitions/offsets, Resilience4j, Non-Blocking Retry Topics, DLT, Redis Cache-Aside, and N+1 vs JOIN FETCH.",
+      "item": [
+        {
+          "name": "01. Check Initial Inventory Stock (Expect LAPTOP-101 = 100, Version = 0)",
+          "request": {
+            "method": "GET",
+            "url": { "raw": "{{inventoryBaseUrl}}/api/v1/inventory", "host": ["{{inventoryBaseUrl}}"], "path": ["api", "v1", "inventory"] },
+            "description": "**Inspect:** Seeded 5 SKUs in `inventory_db.inventory` (`LAPTOP-101`, `MOUSE-202`, `KEYBOARD-303`, `MONITOR-404`, `HEADSET-505`) including optimistic locking `@Version` field."
+          }
+        },
+        {
+          "name": "02. [Stage A+B] Place Direct Order (2 Laptops) -> Order + Outbox Atomic TX",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Accepted 202', () => pm.response.to.have.status(202));",
+                  "var json = pm.response.json();",
+                  "if (json && json.orderId) { pm.collectionVariables.set('lastOrderId', json.orderId); }"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": { "mode": "raw", "raw": "{\n  \"productId\": \"LAPTOP-101\",\n  \"quantity\": 2\n}" },
+            "url": { "raw": "{{orderBaseUrl}}/api/v1/orders", "host": ["{{orderBaseUrl}}"], "path": ["api", "v1", "orders"] },
+            "description": "**Stage A (Transactional Outbox):** Saves `orders` (`PAYMENT_PENDING`) + `order_items` + `outbox_events` (`ORDER_CREATED`, `PENDING`) in ONE ACID MySQL transaction.\n\n**Stage B (Saga):** `OutboxRelayScheduler` (every 1s) publishes `ORDER_CREATED` keyed by `orderId` to `order-events` -> `payment-group` charges -> `order-saga-group` commands `inventory-group` -> `CONFIRMED`."
+          }
+        },
+        {
+          "name": "03. [Stage A] Inspect Outbox Events Table (Verify status = SENT + Partition/Offset)",
+          "request": {
+            "method": "GET",
+            "url": { "raw": "{{orderBaseUrl}}/api/v1/orders/outbox", "host": ["{{orderBaseUrl}}"], "path": ["api", "v1", "orders", "outbox"] },
+            "description": "**Check in MySQL:** `SELECT id, aggregate_id, topic, event_type, status FROM order_db.outbox_events ORDER BY id DESC LIMIT 10;`\nNotice `ORDER_CREATED`, `RESERVE_STOCK`, and `ORDER_CONFIRMED` were ALL safely relayed via Outbox."
+          }
+        },
+        {
+          "name": "04. [Stage B] Check Order Saga Result (Expect CONFIRMED + Kafka Metadata)",
+          "request": {
+            "method": "GET",
+            "url": { "raw": "{{orderBaseUrl}}/api/v1/orders/{{lastOrderId}}", "host": ["{{orderBaseUrl}}"], "path": ["api", "v1", "orders", "{{lastOrderId}}"] },
+            "description": "**Inspect:** Shows exact `kafkaTopic`, `kafkaPartition`, `kafkaOffset`, and `status = CONFIRMED`."
+          }
+        },
+        {
+          "name": "05. [Stage B] Check Payment Record (Expect COMPLETED, $2000)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Payment loaded', () => pm.response.to.have.status(200));",
+                  "var json = pm.response.json();",
+                  "if (json && json.paymentId) { pm.collectionVariables.set('lastPaymentId', json.paymentId); }"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "url": { "raw": "{{paymentBaseUrl}}/api/v1/payments/order/{{lastOrderId}}", "host": ["{{paymentBaseUrl}}"], "path": ["api", "v1", "payments", "order", "{{lastOrderId}}"] },
+            "description": "**Check in MySQL:** `SELECT payment_id, order_id, amount, status FROM payment_db.payments;` (Committed BEFORE `PAYMENT_COMPLETED` was published to Kafka via `TransactionTemplate`)."
+          }
+        },
+        {
+          "name": "06. [Stage B] Verify Inventory Reduced & Cache Evicted",
+          "request": {
+            "method": "GET",
+            "url": { "raw": "{{inventoryBaseUrl}}/api/v1/inventory/LAPTOP-101", "host": ["{{inventoryBaseUrl}}"], "path": ["api", "v1", "inventory", "LAPTOP-101"] },
+            "description": "**Concurrecy Safety (`InventoryRepository.reduceStock`):** Stock decreased via atomic SQL `UPDATE inventory SET quantity = quantity - :qty WHERE product_id = :id AND quantity >= :qty` — prevents race conditions under concurrent orders!"
+          }
+        },
+        {
+          "name": "07. Verify Notification Service (Independent Consumer Group: notification-group)",
+          "request": {
+            "method": "GET",
+            "url": { "raw": "{{notificationBaseUrl}}/api/v1/notifications", "host": ["{{notificationBaseUrl}}"], "path": ["api", "v1", "notifications"] },
+            "description": "**Kafka Consumer Group Independence:** `notification-service` reads the SAME `order-events` topic using `group-id: notification-group` (separate offset bookmark in `__consumer_offsets` from `payment-group` and `cart-group`). Deduplicates using `notification_db.notification_logs.event_id`."
+          }
+        },
+        {
+          "name": "07b. Trigger Test Notification (POST /api/v1/notifications/test)",
+          "request": {
+            "method": "POST",
+            "url": {
+              "raw": "{{notificationBaseUrl}}/api/v1/notifications/test?orderId={{lastOrderId}}",
+              "host": ["{{notificationBaseUrl}}"],
+              "path": ["api", "v1", "notifications", "test"],
+              "query": [{ "key": "orderId", "value": "{{lastOrderId}}" }]
+            },
+            "description": "Manually triggers and persists a test notification entry in `notification_db.notification_logs`."
+          }
+        },
+        {
+          "name": "08. Test Consumer Idempotency - Republish SAME eventId (Stock Must NOT Drop Twice!)",
+          "request": {
+            "method": "POST",
+            "url": { "raw": "{{orderBaseUrl}}/api/v1/orders/{{lastOrderId}}/republish", "host": ["{{orderBaseUrl}}"], "path": ["api", "v1", "orders", "{{lastOrderId}}", "republish"] },
+            "description": "**At-Least-Once Delivery Protection:** Forces Kafka to redeliver the SAME `eventId` to `inventory-commands`. `InventoryService` checks `processed_events.existsById(eventId)` inside the DB transaction, logs `DUPLICATE EVENT SKIPPED`, and does NOT deduct stock again!\n\nVerify with Request 06 right after."
+          }
+        },
+        {
+          "name": "08b. Cancel Order & Trigger Payment Refund + Stock Release Compensation",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Order cancelled 200 OK', () => pm.response.to.have.status(200));",
+                  "pm.test('Order status = CANCELLED', () => pm.expect(pm.response.json().status).to.eql('CANCELLED'));"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "url": {
+              "raw": "{{orderBaseUrl}}/api/v1/orders/{{lastOrderId}}/cancel?reason=Customer%20requested%20cancel",
+              "host": ["{{orderBaseUrl}}"],
+              "path": ["api", "v1", "orders", "{{lastOrderId}}", "cancel"],
+              "query": [{ "key": "reason", "value": "Customer requested cancel" }]
+            },
+            "description": "**Full Symmetric Saga Cancellation Flow:**\n1. Sets `order_db.orders.status = CANCELLED` and inserts BOTH `ORDER_CANCELLED` (`order-events`) AND `RELEASE_STOCK` (`inventory-commands`) into `outbox_events` inside ONE MySQL transaction.\n2. `payment-service` consumes `ORDER_CANCELLED` -> `compensateOrderCancelled()` refunds payment (`REFUNDED`) & emits `PAYMENT_REFUNDED`.\n3. `inventory-service` consumes `RELEASE_STOCK` -> atomically restores reserved stock (`98 -> 100`) idempotently via `processed_events` (`action = RELEASED`) & evicts Redis cache.\n4. `notification-service` logs cancellation/refund notice."
+          }
+        },
+        {
+          "name": "08c. Lookup Payment by PaymentId (Verify REFUNDED After Cancel)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('200 OK', () => pm.response.to.have.status(200));",
+                  "pm.test('Payment compensation status = REFUNDED', () => pm.expect(pm.response.json().status).to.eql('REFUNDED'));"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "url": { "raw": "{{paymentBaseUrl}}/api/v1/payments/{{lastPaymentId}}", "host": ["{{paymentBaseUrl}}"], "path": ["api", "v1", "payments", "{{lastPaymentId}}"] },
+            "description": "Wait ~2s after Request 08b and run this: `status` should now be `REFUNDED`! (Also supports manual refund via `POST /api/v1/payments/{{lastPaymentId}}/refund?reason=SupportOverride`)."
+          }
+        },
+        {
+          "name": "08d. Verify Inventory Stock Released Back After Cancel (Expect Restored Quantity)",
+          "request": {
+            "method": "GET",
+            "url": { "raw": "{{inventoryBaseUrl}}/api/v1/inventory/LAPTOP-101", "host": ["{{inventoryBaseUrl}}"], "path": ["api", "v1", "inventory", "LAPTOP-101"] },
+            "description": "**Saga Stock Compensation Verified:** Confirms `LAPTOP-101` quantity increased back (+2) after `RELEASE_STOCK` was processed! Inspect `GET /api/v1/inventory/processed-events` to see both `RESERVED` and `RELEASED` audit rows."
+          }
+        },
+        {
+          "name": "09. [Stage B Compensation] Order 9999 Laptops -> Auto-Refund Triggered!",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "var json = pm.response.json();",
+                  "if (json && json.orderId) { pm.collectionVariables.set('failedOrderId', json.orderId); }"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": { "mode": "raw", "raw": "{\n  \"productId\": \"LAPTOP-101\",\n  \"quantity\": 9999\n}" },
+            "url": { "raw": "{{orderBaseUrl}}/api/v1/orders", "host": ["{{orderBaseUrl}}"], "path": ["api", "v1", "orders"] },
+            "description": "**Automatic Saga Rollback (Why Saga Exists Without 2PC):**\n1. `payment-service` succeeds charging `$9,999,000` (`COMPLETED`).\n2. `inventory-service` tries atomic deduction for `9999` -> `0` rows updated -> throws `InsufficientStockException` -> emits `STOCK_FAILED`.\n3. `OrderSagaOrchestrator` catches `STOCK_FAILED` -> marks order `CANCELLED` & publishes `ORDER_CANCELLED`.\n4. `payment-service` receives `ORDER_CANCELLED` -> automatically refunds (`REFUNDED`)!"
+          }
+        },
+        {
+          "name": "10. [Stage B Compensation] Check Failed Payment (Wait ~2s -> Expect REFUNDED)",
+          "request": {
+            "method": "GET",
+            "url": { "raw": "{{paymentBaseUrl}}/api/v1/payments/order/{{failedOrderId}}", "host": ["{{paymentBaseUrl}}"], "path": ["api", "v1", "payments", "order", "{{failedOrderId}}"] },
+            "description": "**Expected Output:** `status = REFUNDED` with `failureReason` explaining insufficient stock!"
+          }
+        },
+        {
+          "name": "11. [Stage C Resilience4j] Set External Payment Gateway Unhealthy (healthy=false)",
+          "request": {
+            "method": "POST",
+            "url": {
+              "raw": "{{paymentBaseUrl}}/api/v1/payments/gateway-mode?healthy=false",
+              "host": ["{{paymentBaseUrl}}"],
+              "path": ["api", "v1", "payments", "gateway-mode"],
+              "query": [{ "key": "healthy", "value": "false" }]
+            },
+            "description": "**Simulate Stripe/Razorpay Outage:** Next calls through `@Retry` (2 attempts, 300ms wait) + `@CircuitBreaker` (`slidingWindowSize: 4`, `50%` threshold) + `@Bulkhead` (`maxConcurrentCalls: 10`) will trip the breaker!"
+          }
+        },
+        {
+          "name": "12. [Stage C Resilience4j] Send 3 Orders to Trip Circuit Breaker -> OPEN",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": { "mode": "raw", "raw": "{\n  \"productId\": \"MOUSE-202\",\n  \"quantity\": 1\n}" },
+            "url": {
+              "raw": "{{orderBaseUrl}}/api/v1/orders/bulk?count=3",
+              "host": ["{{orderBaseUrl}}"],
+              "path": ["api", "v1", "orders", "bulk"],
+              "query": [{ "key": "count", "value": "3" }]
+            },
+            "description": "**Resilience4j Aspect Ordering (`Retry -> CircuitBreaker -> Bulkhead`):** Notice `@Retry` sits OUTSIDE `@CircuitBreaker`, so 3 orders x 2 attempts = 6 failing gateway calls >= `minimumNumberOfCalls: 4`, flipping Circuit Breaker from `CLOSED` -> `OPEN`! Orders after `OPEN` fail fast in `gatewayFallback()` without waiting for retry/timeouts (`CallNotPermittedException` is ignored by `@Retry`)."
+          }
+        },
+        {
+          "name": "13. [Stage C Resilience4j] Inspect Circuit Breaker Metrics (Expect state = OPEN)",
+          "request": {
+            "method": "GET",
+            "url": { "raw": "{{paymentBaseUrl}}/api/v1/payments/circuit-breaker", "host": ["{{paymentBaseUrl}}"], "path": ["api", "v1", "payments", "circuit-breaker"] },
+            "description": "**Inspect:** Wait 15s (`waitDurationInOpenState`) and check again -> transitions `OPEN -> HALF_OPEN` (`permittedNumberOfCallsInHalfOpenState: 2`)."
+          }
+        },
+        {
+          "name": "14. [Stage C Resilience4j] Restore Payment Gateway Healthy (healthy=true)",
+          "request": {
+            "method": "POST",
+            "url": {
+              "raw": "{{paymentBaseUrl}}/api/v1/payments/gateway-mode?healthy=true",
+              "host": ["{{paymentBaseUrl}}"],
+              "path": ["api", "v1", "payments", "gateway-mode"],
+              "query": [{ "key": "healthy", "value": "true" }]
+            },
+            "description": "Restores simulated payment gateway to `healthy=true` and resets Circuit Breaker to `CLOSED`."
+          }
+        },
+        {
+          "name": "15. [Stage C @RetryableTopic] Order RETRY-DEMO (-retry-0 -> -1 -> -2 -> -dlt)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": { "mode": "raw", "raw": "{\n  \"productId\": \"RETRY-DEMO\",\n  \"quantity\": 1\n}" },
+            "url": { "raw": "{{orderBaseUrl}}/api/v1/orders", "host": ["{{orderBaseUrl}}"], "path": ["api", "v1", "orders"] },
+            "description": "**Non-Blocking Kafka Retry Pattern:**\n1. `inventory-service` throws `TransientInventoryException` for `RETRY-DEMO`.\n2. Instead of freezing Partition 0 via Thread.sleep (which would block healthy `LAPTOP-101` orders!), `@RetryableTopic` forwards it asynchronously across:\n   `inventory-commands` -> `inventory-commands-retry-0` (2s) -> `-retry-1` (4s) -> `-retry-2` (8s) -> `inventory-commands-dlt`.\n\n**Watch live in Kafka UI (:8085 -> Topics)**!"
+          }
+        },
+        {
+          "name": "16. [Stage C DLT Poison Pill] Send Corrupted JSON -> Direct to DLT",
+          "request": {
+            "method": "POST",
+            "url": { "raw": "{{orderBaseUrl}}/api/v1/orders/demo-poison-pill", "host": ["{{orderBaseUrl}}"], "path": ["api", "v1", "orders", "demo-poison-pill"] },
+            "description": "**Poison Pill Fast-Fail (`exclude = {IllegalArgumentException.class}`):** Malformed JSON cannot ever succeed on retry, so `InventoryConsumer` converts `JsonProcessingException` -> `IllegalArgumentException`, skipping retries and jumping STRAIGHT to `inventory-commands-dlt` (`@DltHandler`)."
+          }
+        },
+        {
+          "name": "17. [Stage C DLT] Inspect Saved Dead-Letter Events (inventory_db.failed_events)",
+          "request": {
+            "method": "GET",
+            "url": { "raw": "{{inventoryBaseUrl}}/api/v1/inventory/failed-events", "host": ["{{inventoryBaseUrl}}"], "path": ["api", "v1", "inventory", "failed-events"] },
+            "description": "**Inspect:** View raw malformed payloads + DLT exception messages saved by `@DltHandler` for developer replay/triage."
+          }
+        },
+        {
+          "name": "18. [Stage D Inventory Redis Cache] Run 2x -> 1st Miss (MySQL), 2nd Hit (Redis 0 SQL, 60s TTL)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "console.log('Inventory catalog lookupTimeMs =', pm.response.json().lookupTimeMs);"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "url": { "raw": "{{inventoryBaseUrl}}/api/v1/inventory/catalog/LAPTOP-101", "host": ["{{inventoryBaseUrl}}"], "path": ["api", "v1", "inventory", "catalog", "LAPTOP-101"] },
+            "description": "**Compare `lookupTimeMs` & Docker Logs:**\n- 1st call logs `REDIS CACHE MISS -> Querying MySQL`.\n- 2nd call hits Redis `products::LAPTOP-101` (`60s` TTL, zero SQL queries).\n\nCheck Redis CLI: `docker exec kafka-demo-redis redis-cli TTL \"products::LAPTOP-101\"`"
+          }
+        },
+        {
+          "name": "19. [Stage D N+1 BAD] Measure Unoptimized Hibernate Queries (sqlQueriesExecuted = 1 + N)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "var json = pm.response.json();",
+                  "console.log('N+1 BAD sqlQueriesExecuted =', json.sqlQueriesExecuted, 'orders =', json.orderCount);",
+                  "pm.test('Demonstrates 1+N query pattern when orders > 0', () => {",
+                  "  if (json.orderCount > 1) { pm.expect(json.sqlQueriesExecuted).to.be.above(1); }",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "url": { "raw": "{{orderBaseUrl}}/api/v1/orders/demo-n-plus-1", "host": ["{{orderBaseUrl}}"], "path": ["api", "v1", "orders", "demo-n-plus-1"] },
+            "description": "**N+1 Problem Live Measurement:** Uses `SqlQueryCounter` (`ThreadLocal` Hibernate `StatementInspector`) to count exact SQL queries on this HTTP thread while iterating lazy `order.getItems()`. You'll see `1 + N` queries!"
+          }
+        },
+        {
+          "name": "20. [Stage D JOIN FETCH GOOD] Compare Optimized Single SQL Query (sqlQueriesExecuted = 1)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "var json = pm.response.json();",
+                  "console.log('JOIN FETCH GOOD sqlQueriesExecuted =', json.sqlQueriesExecuted, 'orders =', json.orderCount);",
+                  "pm.test('Executes at most 1 SQL query regardless of N orders', () => {",
+                  "  pm.expect(json.sqlQueriesExecuted).to.be.at.most(1);",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "url": { "raw": "{{orderBaseUrl}}/api/v1/orders/demo-optimized", "host": ["{{orderBaseUrl}}"], "path": ["api", "v1", "orders", "demo-optimized"] },
+            "description": "**Fix with `LEFT JOIN FETCH`:** `OrderRepository.findAllWithItems()` loads all orders + items in **1 SQL query** total (`sqlQueriesExecuted = 1`). Compare `durationMs` and `sqlQueriesExecuted` against Request 19!"
+          }
+        },
+        {
+          "name": "21. Reset Default Inventory Stock (All 5 SKUs)",
+          "request": {
+            "method": "POST",
+            "url": { "raw": "{{inventoryBaseUrl}}/api/v1/inventory/reset", "host": ["{{inventoryBaseUrl}}"], "path": ["api", "v1", "inventory", "reset"] },
+            "description": "Resets `LAPTOP-101` (100), `MOUSE-202` (50), `KEYBOARD-303` (30), `MONITOR-404` (20), and `HEADSET-505` (40) for clean re-runs."
+          }
+        }
+      ]
+    },
+    {
+      "name": "4. Observability, Resilience4j Actuators & Rate Limiting",
+      "description": "Production inspection endpoints: Gateway routes, Actuator CircuitBreakers/Bulkheads, Prometheus metrics, and how to trigger 429 Rate Limiting.",
+      "item": [
+        {
+          "name": "Gateway Routes & CorrelationId Check",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Status 200 OK', () => pm.response.to.have.status(200));",
+                  "pm.test('Gateway stamped X-Correlation-Id', () => pm.response.to.have.header('X-Correlation-Id'));"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "url": { "raw": "{{gatewayUrl}}/actuator/gateway/routes", "host": ["{{gatewayUrl}}"], "path": ["actuator", "gateway", "routes"] },
+            "description": "Inspect active Spring Cloud Gateway routes (`auth-service`, `product-service`, `cart-service`, `order-service`, `inventory-service`, `notification-service`, `payment-service`) and verify `X-Correlation-Id` response header."
+          }
+        },
+        {
+          "name": "Rate Limit Smoke Test Endpoint (Run 60 Iterations <1s in Runner -> Expect 429)",
+          "request": {
+            "method": "GET",
+            "url": { "raw": "{{gatewayUrl}}/api/v1/categories", "host": ["{{gatewayUrl}}"], "path": ["api", "v1", "categories"] },
+            "description": "**How to test Rate Limiting (`429 Too Many Requests`):**\n`CorrelationAndRateLimitFilter` enforces `requests-per-second: 50` per client IP on API paths (skipping `/actuator/**`).\nOpen Postman **Collection Runner**, select ONLY this request, set **Iterations = 65**, **Delay = 0 ms**, and run -> the first 50 within 1 second return `200 OK`, and requests 51+ return **429 Too Many Requests**!"
+          }
+        },
+        {
+          "name": "Payment Resilience4j CircuitBreakers Actuator",
+          "request": {
+            "method": "GET",
+            "url": { "raw": "{{paymentBaseUrl}}/actuator/circuitbreakers", "host": ["{{paymentBaseUrl}}"], "path": ["actuator", "circuitbreakers"] },
+            "description": "Live Resilience4j state, buffered calls, failed calls, and failure rate threshold (`paymentGateway`)."
+          }
+        },
+        {
+          "name": "Payment Resilience4j Bulkheads Actuator",
+          "request": {
+            "method": "GET",
+            "url": { "raw": "{{paymentBaseUrl}}/actuator/bulkheads", "host": ["{{paymentBaseUrl}}"], "path": ["actuator", "bulkheads"] },
+            "description": "Live Bulkhead concurrency slots (`maxConcurrentCalls: 10`, `maxWaitDuration: 100ms`) isolating payment gateway threads."
+          }
+        },
+        {
+          "name": "Order Service Prometheus Metrics (/actuator/prometheus)",
+          "request": {
+            "method": "GET",
+            "url": { "raw": "{{orderBaseUrl}}/actuator/prometheus", "host": ["{{orderBaseUrl}}"], "path": ["actuator", "prometheus"] },
+            "description": "**Production Metrics to Check Here:**\n- `http_server_requests_seconds_count` / `_max` (API latency p95/p99)\n- `hikaricp_connections_active` / `hikaricp_connections_pending` (DB connection pool saturation!)\n- `jvm_memory_used_bytes` / `jvm_gc_pause_seconds`\n- `resilience4j_circuitbreaker_state` (on `payment-service:8184/actuator/prometheus`)\n\nAlso open http://localhost:9091/targets to verify all 8 services are UP."
+          }
+        }
+      ]
+    }
+  ]
+}

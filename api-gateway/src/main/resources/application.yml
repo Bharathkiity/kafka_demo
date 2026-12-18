@@ -1,0 +1,62 @@
+server:
+  port: ${SERVER_PORT:8088}
+
+spring:
+  application:
+    name: api-gateway
+
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6380}
+
+  cloud:
+    gateway:
+      routes:
+        - id: auth-service
+          uri: ${AUTH_SERVICE_URL:http://localhost:8185}
+          predicates:
+            - Path=/api/v1/auth/**, /api/v1/users/**
+
+        - id: product-service
+          uri: ${PRODUCT_SERVICE_URL:http://localhost:8186}
+          predicates:
+            - Path=/api/v1/products/**, /api/v1/categories/**
+
+        - id: cart-service
+          uri: ${CART_SERVICE_URL:http://localhost:8187}
+          predicates:
+            - Path=/api/v1/cart/**
+
+        - id: order-service
+          uri: ${ORDER_SERVICE_URL:http://localhost:8181}
+          predicates:
+            - Path=/api/v1/orders/**, /api/orders/**
+
+        - id: inventory-service
+          uri: ${INVENTORY_SERVICE_URL:http://localhost:8182}
+          predicates:
+            - Path=/api/v1/inventory/**, /api/inventory/**
+
+        - id: notification-service
+          uri: ${NOTIFICATION_SERVICE_URL:http://localhost:8183}
+          predicates:
+            - Path=/api/v1/notifications/**, /api/notifications/**
+
+        - id: payment-service
+          uri: ${PAYMENT_SERVICE_URL:http://localhost:8184}
+          predicates:
+            - Path=/api/v1/payments/**, /api/payments/**
+
+app:
+  jwt:
+    secret: ${JWT_SECRET:shopsphere-super-secret-jwt-signing-key-256-bits-minimum}
+  rate-limit:
+    requests-per-second: 50
+    redis-enabled: ${RATE_LIMIT_REDIS_ENABLED:true}
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,gateway,prometheus

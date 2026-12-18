@@ -1,0 +1,172 @@
+name: ShopSphere CI Pipeline
+
+# Continuous Integration ONLY (no CD deployment to Docker Hub or AWS EC2).
+# Runs automatically on every push or Pull Request targeting `main`, and can be triggered manually.
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+# Cancel any older in-progress CI run for the same branch/PR when a newer commit arrives.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # ============================================================================
+  # STAGE 1: Fast Configuration & Contract Validation
+  # ============================================================================
+  validate-configs:
+    name: 1. Validate Compose & Postman JSON
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate docker-compose.yml syntax
+        run: docker compose -f docker-compose.yml config --quiet
+
+      - name: Validate Postman JSON collections
+        run: |
+          for file in postman/*.json; do
+            echo "Validating $file"
+            python3 -m json.tool "$file" > /dev/null
+          done
+
+      - name: Verify SQL init and monitoring configs exist
+        run: |
+          test -f mysql-init/01-init-databases.sql
+          test -f monitoring/prometheus.yml
+
+  # ============================================================================
+  # STAGE 2: Build, Test & Package All 8 Spring Boot Microservices (Java 21)
+  # ============================================================================
+  build-and-test-services:
+    name: 2. Maven Test & JAR (${{ matrix.service }})
+    runs-on: ubuntu-latest
+    strategy:
+      # Keep testing all 8 services even if one fails so developers see every failure at once.
+      fail-fast: false
+      matrix:
+        service:
+          - api-gateway
+          - auth-service
+          - cart-service
+          - inventory-service
+          - notification-service
+          - order-service
+          - payment-service
+          - product-service
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 21 (Temurin) & cache Maven dependencies
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+          cache-dependency-path: ${{ matrix.service }}/pom.xml
+
+      - name: Run unit & integration tests (mvn test)
+        working-directory: ${{ matrix.service }}
+        run: mvn -B test
+
+      - name: Generate Spring Boot executable JAR (mvn package)
+        working-directory: ${{ matrix.service }}
+        run: mvn -B package -DskipTests
+
+      - name: Upload Surefire test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports-${{ matrix.service }}
+          path: ${{ matrix.service }}/target/surefire-reports/
+          if-no-files-found: ignore
+          retention-days: 5
+
+      - name: Upload built JAR artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: jar-${{ matrix.service }}
+          path: ${{ matrix.service }}/target/*.jar
+          if-no-files-found: error
+          retention-days: 5
+
+  # ============================================================================
+  # STAGE 3: Build Docker Images (CI Verification Only — No Push / No Deployment)
+  # ============================================================================
+  build-docker-images:
+    name: 3. Build Docker Image (${{ matrix.service }})
+    needs: [ validate-configs, build-and-test-services ]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        service:
+          - api-gateway
+          - auth-service
+          - cart-service
+          - inventory-service
+          - notification-service
+          - order-service
+          - payment-service
+          - product-service
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build Docker image on runner (push=false, no deployment)
+        uses: docker/build-push-action@v6
+        with:
+          context: ./${{ matrix.service }}
+          file: ./${{ matrix.service }}/Dockerfile
+          push: false
+          load: true
+          tags: shopsphere/${{ matrix.service }}:${{ github.sha }}
+          cache-from: type=gha,scope=${{ matrix.service }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service }}
+
+      - name: Verify Docker image built locally
+        run: docker images "shopsphere/${{ matrix.service }}"
+
+  # ============================================================================
+  # STAGE 4: Final CI Summary Gate (Stops Here — No CD Deployment)
+  # ============================================================================
+  ci-summary:
+    name: 4. CI Pipeline Summary (No CD)
+    needs: [ validate-configs, build-and-test-services, build-docker-images ]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish CI Summary
+        run: |
+          echo "## ShopSphere CI Pipeline Result" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Stage | Result |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| --- | --- |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| 1. Validate Compose & Postman JSON | ${{ needs.validate-configs.result }} |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| 2. Maven Test & JAR Package (8 Services) | ${{ needs.build-and-test-services.result }} |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| 3. Docker Image Builds (No Push / No Deploy) | ${{ needs.build-docker-images.result }} |" >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "${{ needs.validate-configs.result }}" != "success" ] || \
+             [ "${{ needs.build-and-test-services.result }}" != "success" ] || \
+             [ "${{ needs.build-docker-images.result }}" != "success" ]; then
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "One or more CI stages failed." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "All CI stages passed. Continuous Deployment (Docker push / EC2 SSH deploy) is intentionally disabled." >> "$GITHUB_STEP_SUMMARY"

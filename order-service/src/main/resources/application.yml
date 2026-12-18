@@ -1,0 +1,62 @@
+server:
+  port: ${SERVER_PORT:8181}
+
+spring:
+  application:
+    name: order-service
+
+  datasource:
+    url: jdbc:mysql://${MYSQL_HOST:localhost}:${MYSQL_PORT:3308}/order_db?createDatabaseIfNotExist=true&useSSL=false&allowPublicKeyRetrieval=true
+    username: ${MYSQL_USER:root}
+    password: ${MYSQL_PASSWORD:root}
+    driver-class-name: com.mysql.cj.jdbc.Driver
+
+  jpa:
+    hibernate:
+      ddl-auto: update
+    show-sql: true
+    properties:
+      hibernate:
+        format_sql: true
+        # Enabled so /api/orders/demo-n-plus-1 vs /demo-optimized can report exact SQL query counts
+        generate_statistics: true
+        # Guardrail: fail loudly instead of silently paginating a collection JOIN FETCH in JVM memory!
+        query:
+          fail_on_pagination_over_collection_fetch: true
+
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+
+    producer:
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      # OutboxRelayScheduler stores serialized JSON Strings in outbox_events.payload and sends them cleanly
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer
+      acks: all
+      properties:
+        enable.idempotence: true
+
+    consumer:
+      group-id: order-saga-group
+      auto-offset-reset: earliest
+      enable-auto-commit: false
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+
+    listener:
+      ack-mode: manual_immediate
+
+app:
+  kafka:
+    topic:
+      order-events: order-events
+      payment-events: payment-events
+      inventory-commands: inventory-commands
+      inventory-events: inventory-events
+  outbox:
+    poll-delay-ms: 1000
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics,prometheus

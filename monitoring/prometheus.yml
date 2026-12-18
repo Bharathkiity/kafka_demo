@@ -1,0 +1,16 @@
+global:
+  scrape_interval: 15s
+
+scrape_configs:
+  - job_name: 'shopsphere-microservices'
+    metrics_path: '/actuator/prometheus'
+    static_configs:
+      - targets:
+          - 'api-gateway:8088'
+          - 'auth-service:8185'
+          - 'product-service:8186'
+          - 'cart-service:8187'
+          - 'order-service:8181'
+          - 'inventory-service:8182'
+          - 'notification-service:8183'
+          - 'payment-service:8184'

@@ -1,0 +1,60 @@
+server:
+  port: ${SERVER_PORT:8182}
+
+spring:
+  application:
+    name: inventory-service
+
+  datasource:
+    url: jdbc:mysql://${MYSQL_HOST:localhost}:${MYSQL_PORT:3308}/inventory_db?createDatabaseIfNotExist=true&useSSL=false&allowPublicKeyRetrieval=true
+    username: ${MYSQL_USER:root}
+    password: ${MYSQL_PASSWORD:root}
+    driver-class-name: com.mysql.cj.jdbc.Driver
+
+  jpa:
+    hibernate:
+      ddl-auto: update
+    show-sql: true
+    properties:
+      hibernate:
+        format_sql: true
+
+  # Redis Cache-Aside configuration (host 6380 avoids Employee Redis 6379; docker uses redis:6379)
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6380}
+
+  cache:
+    type: redis
+
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
+
+    consumer:
+      group-id: inventory-group
+      auto-offset-reset: earliest
+      enable-auto-commit: false
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+
+    listener:
+      ack-mode: manual_immediate
+      concurrency: ${KAFKA_LISTENER_CONCURRENCY:1}
+
+app:
+  kafka:
+    topic:
+      inventory-commands: inventory-commands
+      inventory-events: inventory-events
+    # Non-blocking @RetryableTopic exponential backoff:
+    # Dev/Demo defaults: 2s -> 4s -> 8s -> DLT (In production you can set 60000ms x 5 = 1m -> 5m -> 30m!)
+    retry:
+      initial-delay-ms: 2000
+      multiplier: 2.0
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,caches,prometheus

@@ -1,0 +1,389 @@
+{
+  "info": {
+    "name": "Redis Caching in Real-Time Industry — Complete Postman Guide",
+    "_postman_id": "b7d21f88-90c4-41d2-redis-industry-2026",
+    "description": "### Focused Redis Caching Industry Guide\n\nThis collection walks through **every practical Redis caching pattern a 2–4 year Java Spring Boot developer writes in real projects** — without academic fluff.\n\n**Before Testing:**\n1. Start Docker: `docker compose up -d --build` inside `c:\\Spring_Microservice\\kafka-ecommerce-demo`\n2. Open a terminal to watch **Redis RAM live**:\n   ```powershell\n   docker exec -it kafka-demo-redis redis-cli\n   KEYS \"*\"\n   ```\n   *(Tip: To watch every Redis command execute in real time, open a 2nd PowerShell window and run `docker exec -it kafka-demo-redis redis-cli MONITOR`!)*\n3. Watch app logs to verify Cache Miss vs Cache Hit (0 SQL queries):\n   ```powershell\n   docker logs -f product-service\n   docker logs -f inventory-service\n   ```",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    { "key": "gatewayUrl", "value": "http://localhost:8088" },
+    { "key": "productBaseUrl", "value": "http://localhost:8186" },
+    { "key": "inventoryBaseUrl", "value": "http://localhost:8182" },
+    { "key": "orderBaseUrl", "value": "http://localhost:8181" },
+    { "key": "adminToken", "value": "" },
+    { "key": "demoSku", "value": "WEBCAM-606" }
+  ],
+  "item": [
+    {
+      "name": "1. Cache-Aside + TTL + @CachePut + @CacheEvict (Product Service)",
+      "description": "Covers 85-90% of day-to-day Redis work for Java backend developers: lazy loading reads with TTL, keeping cache fresh on writes (@CachePut), removing stale/deleted items (@CacheEvict), and knowing what NOT to cache.",
+      "item": [
+        {
+          "name": "01. Inspect Configured Cache Names (/actuator/caches)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('200 OK', () => pm.response.to.have.status(200));",
+                  "pm.test('shop-products cache registered in RedisCacheManager', () => {",
+                  "  var caches = pm.response.json().cacheManagers.cacheManager.caches;",
+                  "  pm.expect(caches).to.have.property('shop-products');",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "url": { "raw": "{{productBaseUrl}}/actuator/caches", "host": ["{{productBaseUrl}}"], "path": ["actuator", "caches"] },
+            "description": "**What to understand:** Spring Boot auto-configures `RedisCacheManager` when `spring-boot-starter-data-redis` + `@EnableCaching` + `spring.cache.type=redis` are set.\n\nYou will see cache name `shop-products` registered with Redis."
+          }
+        },
+        {
+          "name": "02. [1st Call = CACHE MISS] Read LAPTOP-101 -> Hits MySQL & Stores in Redis (TTL 5m)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('200 OK', () => pm.response.to.have.status(200));",
+                  "console.log('1st Call (MISS) responseTimeMs =', pm.response.responseTime);"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "url": { "raw": "{{gatewayUrl}}/api/v1/products/LAPTOP-101", "host": ["{{gatewayUrl}}"], "path": ["api", "v1", "products", "LAPTOP-101"] },
+            "description": "**Cache-Aside Read Step 1 (MISS):**\n1. `@Cacheable(value = \"shop-products\", key = \"#productId\")` checks Redis for key `shop-products::LAPTOP-101`.\n2. Key is absent -> Spring enters the Java method -> Hibernate queries `product_db.products`.\n3. Spring serializes `ProductDto` as readable JSON (via `Jackson2JsonRedisSerializer` in `RedisCacheConfig.java`) and executes `SETEX \"shop-products::LAPTOP-101\" 300 \"{...}\"` in Redis.\n\n**Verify right now:**\n- Logs: `docker logs product-service` shows `CACHE MISS -> querying product_db` + `Hibernate: select ...`\n- Redis CLI: `GET \"shop-products::LAPTOP-101\"` and `TTL \"shop-products::LAPTOP-101\"` (shows remaining seconds out of 300s)."
+          }
+        },
+        {
+          "name": "03. [2nd Call = CACHE HIT] Read LAPTOP-101 Again -> 0 SQL Queries (Served from Redis RAM)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('200 OK', () => pm.response.to.have.status(200));",
+                  "console.log('2nd Call (HIT) responseTimeMs =', pm.response.responseTime);"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "url": { "raw": "{{gatewayUrl}}/api/v1/products/LAPTOP-101", "host": ["{{gatewayUrl}}"], "path": ["api", "v1", "products", "LAPTOP-101"] },
+            "description": "**Cache-Aside Read Step 2 (HIT):**\n1. `@Cacheable` finds `shop-products::LAPTOP-101` in Redis RAM.\n2. Spring deserializes JSON directly and returns it — **the Java method body does NOT even execute!**\n\n**Verify right now:**\n- Look at `docker logs product-service`: **NO** `CACHE MISS` line and **NO** Hibernate SQL query appeared!\n- Check Postman Console: `responseTimeMs` dropped significantly compared to Call 1."
+          }
+        },
+        {
+          "name": "04a. Register ADMIN (Setup for Cache Write Demos)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('201 Created or 409 Already Exists', () => pm.expect([201, 409]).to.include(pm.response.code));",
+                  "if (pm.response.code === 201) { pm.collectionVariables.set('adminToken', pm.response.json().accessToken); }"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"fullName\": \"Redis Admin\",\n  \"email\": \"admin@shopsphere.dev\",\n  \"password\": \"Admin@123\",\n  \"role\": \"ADMIN\"\n}"
+            },
+            "url": { "raw": "{{gatewayUrl}}/api/v1/auth/register", "host": ["{{gatewayUrl}}"], "path": ["api", "v1", "auth", "register"] },
+            "description": "Creates an `ADMIN` user (or if already created, run 04b next)."
+          }
+        },
+        {
+          "name": "04b. Login ADMIN (Gets Fresh {{adminToken}})",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('200 OK', () => pm.response.to.have.status(200));",
+                  "pm.collectionVariables.set('adminToken', pm.response.json().accessToken);"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"admin@shopsphere.dev\",\n  \"password\": \"Admin@123\"\n}"
+            },
+            "url": { "raw": "{{gatewayUrl}}/api/v1/auth/login", "host": ["{{gatewayUrl}}"], "path": ["api", "v1", "auth", "login"] },
+            "description": "Always sets `{{adminToken}}` so Admin write operations (`POST`/`PATCH`/`DELETE`) pass API Gateway RBAC."
+          }
+        },
+        {
+          "name": "05. [@CachePut on Create] Create Product -> Writes MySQL AND Pre-Warms Redis",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "exec": [
+                  "var uniqueSku = 'WEBCAM-' + Math.floor(1000 + Math.random() * 9000);",
+                  "pm.collectionVariables.set('demoSku', uniqueSku);"
+                ],
+                "type": "text/javascript"
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('201 Created', () => pm.response.to.have.status(201));",
+                  "pm.test('Returned created SKU', () => pm.expect(pm.response.json().productId).to.eql(pm.collectionVariables.get('demoSku')));"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Authorization", "value": "Bearer {{adminToken}}" },
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"productId\": \"{{demoSku}}\",\n  \"name\": \"4K Streaming Webcam\",\n  \"description\": \"Pre-warmed in Redis via @CachePut\",\n  \"category\": \"Accessories\",\n  \"price\": 129.99\n}"
+            },
+            "url": { "raw": "{{gatewayUrl}}/api/v1/products", "host": ["{{gatewayUrl}}"], "path": ["api", "v1", "products"] },
+            "description": "**Industry Pattern — Cache Warming on Create (`@CachePut(value = \"shop-products\", key = \"#result.productId\")`):**\n1. Pre-request script picks a fresh SKU `{{demoSku}}` so this test is 100% repeatable.\n2. `ProductService.createProduct` saves to MySQL AND writes `shop-products::{{demoSku}}` directly into Redis.\n\n**Verify in Redis CLI:** `GET \"shop-products::WEBCAM-...\"` already exists BEFORE any GET request happens!"
+          }
+        },
+        {
+          "name": "06. [Instant HIT — NO Miss!] Read Newly Created {{demoSku}} -> 0 SQL Queries",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('200 OK', () => pm.response.to.have.status(200));",
+                  "pm.test('Price is 129.99', () => pm.expect(pm.response.json().price).to.eql(129.99));"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "url": { "raw": "{{gatewayUrl}}/api/v1/products/{{demoSku}}", "host": ["{{gatewayUrl}}"], "path": ["api", "v1", "products", "{{demoSku}}"] },
+            "description": "Because Request 05 used `@CachePut`, reading `{{demoSku}}` for the very first time is ALREADY a **Cache Hit** (`CACHE MISS` will NOT appear in logs!)."
+          }
+        },
+        {
+          "name": "07. [@CachePut on Update] Change Price ($129.99 -> $149.99) -> Fixes Stale Cache",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('200 OK', () => pm.response.to.have.status(200));",
+                  "pm.test('Price updated to 149.99', () => pm.expect(pm.response.json().price).to.eql(149.99));"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "PATCH",
+            "header": [
+              { "key": "Authorization", "value": "Bearer {{adminToken}}" },
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"price\": 149.99\n}"
+            },
+            "url": { "raw": "{{gatewayUrl}}/api/v1/products/{{demoSku}}", "host": ["{{gatewayUrl}}"], "path": ["api", "v1", "products", "{{demoSku}}"] },
+            "description": "**Industry Rule #1: Never Leave Stale Cache Behind!**\nIf an admin updated MySQL price without updating/deleting Redis, customers would still see `$129.99` until the 5m TTL expired!\n`@CachePut(value = \"shop-products\", key = \"#productId\")` updates MySQL and overwrites `shop-products::{{demoSku}}` in the same request.\n\n**Try running Request 06 again** -> returns `$149.99` straight from Redis!"
+          }
+        },
+        {
+          "name": "08a. [@CacheEvict on Delete] Delete {{demoSku}} -> Deletes Key from Redis",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('204 No Content', () => pm.response.to.have.status(204));"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "DELETE",
+            "header": [{ "key": "Authorization", "value": "Bearer {{adminToken}}" }],
+            "url": { "raw": "{{gatewayUrl}}/api/v1/products/{{demoSku}}", "host": ["{{gatewayUrl}}"], "path": ["api", "v1", "products", "{{demoSku}}"] },
+            "description": "**Cache Eviction (`@CacheEvict`):** Marks `active=false` in MySQL AND deletes `shop-products::{{demoSku}}` from Redis (`DEL` command in `redis-cli MONITOR`)."
+          }
+        },
+        {
+          "name": "08b. [Verify Deletion] Read Deleted {{demoSku}} -> Expect 404 (Not Null-Cached)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Deleted item returns 404 Not Found', () => pm.response.to.have.status(404));"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "url": { "raw": "{{gatewayUrl}}/api/v1/products/{{demoSku}}", "host": ["{{gatewayUrl}}"], "path": ["api", "v1", "products", "{{demoSku}}"] },
+            "description": "Confirms Redis does NOT return ghost data after `@CacheEvict`. Also note `disableCachingNullValues()` in `RedisCacheConfig.java` ensures exceptions/nulls are not cached."
+          }
+        },
+        {
+          "name": "09. Paginated Filter Search (Why Industry Uses DB Index Instead of Blind Caching)",
+          "request": {
+            "method": "GET",
+            "url": {
+              "raw": "{{gatewayUrl}}/api/v1/products?category=Accessories&page=0&size=5&sort=price,asc",
+              "host": ["{{gatewayUrl}}"],
+              "path": ["api", "v1", "products"],
+              "query": [
+                { "key": "category", "value": "Accessories" },
+                { "key": "page", "value": "0" },
+                { "key": "size", "value": "5" },
+                { "key": "sort", "value": "price,asc" }
+              ]
+            },
+            "description": "**Important Industry Lesson (What NOT to Cache with `@Cacheable`):**\nPaginated search endpoints have hundreds of parameter combinations (`category`, `page`, `size`, `sort`). Caching every combination wastes Redis RAM and causes cache invalidation nightmares.\nInstead, `product_db.products` relies on composite SQL index `idx_products_category_active` + `Pageable`, while caching individual hot details (`GET /products/{id}`)."
+          }
+        }
+      ]
+    },
+    {
+      "name": "2. Event-Driven Cache Eviction Across Services (Inventory + Kafka)",
+      "description": "Shows how real microservices keep Redis fresh when ANOTHER service (or async Kafka consumer) modifies the underlying MySQL row.",
+      "item": [
+        {
+          "name": "10. [1st Call = MISS] Inventory Catalog Lookup LAPTOP-101 (60s TTL -> 'products::LAPTOP-101')",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('200 OK', () => pm.response.to.have.status(200));",
+                  "console.log('1st Inventory Lookup (MISS) ms =', pm.response.json().lookupTimeMs);"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "url": { "raw": "{{inventoryBaseUrl}}/api/v1/inventory/catalog/LAPTOP-101", "host": ["{{inventoryBaseUrl}}"], "path": ["api", "v1", "inventory", "catalog", "LAPTOP-101"] },
+            "description": "**Redis Key:** `products::LAPTOP-101` with **60-second TTL** (`inventory-service/RedisCacheConfig.java`). Notice the current `quantity` (e.g., 100).\nLogs show: `REDIS CACHE MISS -> Querying MySQL inventory_db`."
+          }
+        },
+        {
+          "name": "11. [2nd Call = HIT] Inventory Catalog Lookup LAPTOP-101 (0 SQL Queries)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('200 OK', () => pm.response.to.have.status(200));",
+                  "console.log('2nd Inventory Lookup (HIT) ms =', pm.response.json().lookupTimeMs);"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "url": { "raw": "{{inventoryBaseUrl}}/api/v1/inventory/catalog/LAPTOP-101", "host": ["{{inventoryBaseUrl}}"], "path": ["api", "v1", "inventory", "catalog", "LAPTOP-101"] },
+            "description": "Served from Redis RAM (`0` SQL queries, `lookupTimeMs` typically `0-2 ms`)."
+          }
+        },
+        {
+          "name": "12. [@CachePut] Update Inventory Price -> Immediately Visible in Cache",
+          "request": {
+            "method": "PUT",
+            "url": {
+              "raw": "{{inventoryBaseUrl}}/api/v1/inventory/catalog/LAPTOP-101/price?price=1050.00",
+              "host": ["{{inventoryBaseUrl}}"],
+              "path": ["api", "v1", "inventory", "catalog", "LAPTOP-101", "price"],
+              "query": [{ "key": "price", "value": "1050.00" }]
+            },
+            "description": "Updates `inventory_db.inventory.price` AND refreshes `products::LAPTOP-101` in Redis via `@CachePut`."
+          }
+        },
+        {
+          "name": "13. Place Order (2 Laptops) -> Kafka Consumer Evicts Redis Cache Automatically!",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"productId\": \"LAPTOP-101\",\n  \"quantity\": 2\n}"
+            },
+            "url": { "raw": "{{orderBaseUrl}}/api/v1/orders", "host": ["{{orderBaseUrl}}"], "path": ["api", "v1", "orders"] },
+            "description": "**Crucial Industry Pattern (Cache Invalidation After Async Write):**\n1. Order flows through Outbox -> Kafka -> Payment -> `InventoryService.processReserveStock()`.\n2. `InventoryService` commits `quantity = quantity - 2` in MySQL FIRST via `TransactionTemplate`, and THEN calls `catalogService.evictProductCache(\"LAPTOP-101\")` (`@CacheEvict`).\n\n*Wait ~2 seconds for Kafka Saga to finish, then run Request 14!*"
+          }
+        },
+        {
+          "name": "14. Read Inventory Catalog Again (Cache Miss -> Fresh Reduced Stock Loaded!)",
+          "request": {
+            "method": "GET",
+            "url": { "raw": "{{inventoryBaseUrl}}/api/v1/inventory/catalog/LAPTOP-101", "host": ["{{inventoryBaseUrl}}"], "path": ["api", "v1", "inventory", "catalog", "LAPTOP-101"] },
+            "description": "Because the Kafka consumer evicted `products::LAPTOP-101` right after MySQL committed, this call misses Redis once, reads the exact new stock (`quantity - 2`) from MySQL, and caches the fresh value for the next 60s!"
+          }
+        }
+      ]
+    },
+    {
+      "name": "3. Monitor Redis & Cache Health in Actuators",
+      "item": [
+        {
+          "name": "15. Product Service Redis Health Check",
+          "request": {
+            "method": "GET",
+            "url": { "raw": "{{productBaseUrl}}/actuator/health", "host": ["{{productBaseUrl}}"], "path": ["actuator", "health"] },
+            "description": "Confirms Redis connection from `product-service` to `redis:6379` (or host `6380`) is `UP`."
+          }
+        },
+        {
+          "name": "16. Inventory Service Cache Names (/actuator/caches)",
+          "request": {
+            "method": "GET",
+            "url": { "raw": "{{inventoryBaseUrl}}/actuator/caches", "host": ["{{inventoryBaseUrl}}"], "path": ["actuator", "caches"] },
+            "description": "Confirms `products` cache is active in `inventory-service`."
+          }
+        },
+        {
+          "name": "17. Reset Inventory Stock Back to Defaults",
+          "request": {
+            "method": "POST",
+            "url": { "raw": "{{inventoryBaseUrl}}/api/v1/inventory/reset", "host": ["{{inventoryBaseUrl}}"], "path": ["api", "v1", "inventory", "reset"] },
+            "description": "Resets all 5 seeded SKUs (`LAPTOP-101 = 100`, price `1000.00`). Note: Run Request 12 or evict/wait 60s if you cached the $1050 price earlier."
+          }
+        }
+      ]
+    }
+  ]
+}

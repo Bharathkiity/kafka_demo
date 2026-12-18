@@ -1,0 +1,197 @@
+{
+  "info": {
+    "name": "Hibernate N+1 Problem & All Top Industry Solutions — Live Postman Lab",
+    "_postman_id": "c9f10b44-7e3a-4b11-nplus1-lab-2026",
+    "description": "### Live N+1 Debugging & Optimization Lab (order-service :8181 & product-service :8186)\n\nRun requests **01 through 07** in exact order while watching Docker logs (`docker logs -f order-service`) to compare the exact SQL queries Hibernate executes!\n\n- **01**: Seeds 10 Orders (`N = 10`)\n- **02**: Reproduces N+1 (`1 + N` SQL queries!)\n- **03**: Fixes with **JPQL `JOIN FETCH`** (`1` query)\n- **04**: Fixes with **JPA `@EntityGraph`** (`1` query)\n- **05**: Fixes with **DTO Constructor Projection** (`1` query, 0 Entity proxies in RAM — fastest for read tables!)\n- **06**: Fixes **Paginated (`Pageable`) collection fetch** with **2-Step IDs -> `IN` Fetch** (prevents `HHH90003004` in-memory OOM!)\n- **07**: Shows **Hibernate `default_batch_fetch_size: 20`** inside `product-service` (`Product` + `FileMetaData` images)",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    { "key": "orderBaseUrl", "value": "http://localhost:8181" },
+    { "key": "productBaseUrl", "value": "http://localhost:8186" }
+  ],
+  "item": [
+    {
+      "name": "01. Seed 10 Orders (Create N = 10 Parent Rows + Child Items)",
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "exec": [
+              "pm.test('202 Accepted', () => pm.response.to.have.status(202));",
+              "pm.test('Created 10 orders', () => pm.expect(pm.response.json().length).to.eql(10));"
+            ],
+            "type": "text/javascript"
+          }
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "header": [{ "key": "Content-Type", "value": "application/json" }],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"productId\": \"LAPTOP-101\",\n  \"quantity\": 1\n}"
+        },
+        "url": {
+          "raw": "{{orderBaseUrl}}/api/v1/orders/bulk?count=10",
+          "host": ["{{orderBaseUrl}}"],
+          "path": ["api", "v1", "orders", "bulk"],
+          "query": [{ "key": "count", "value": "10" }]
+        },
+        "description": "Creates 10 `OrderEntity` rows (and 10 child `OrderItemEntity` rows) in `order_db` so N+1 is clearly measurable in Requests 02–06."
+      }
+    },
+    {
+      "name": "02. [BAD - LAZY Loop] Reproduce N+1 Problem (1 + N SQL Queries!)",
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "exec": [
+              "pm.test('200 OK', () => pm.response.to.have.status(200));",
+              "var json = pm.response.json();",
+              "console.log('[N+1 BAD] ordersCount =', json.ordersCount, '| sqlQueriesExecuted =', json.sqlQueriesExecuted, '| durationMs =', json.durationMs);",
+              "pm.test('Executed 1 + N SQL queries', () => {",
+              "  pm.expect(json.sqlQueriesExecuted).to.be.at.least(json.ordersCount + 1);",
+              "});"
+            ],
+            "type": "text/javascript"
+          }
+        }
+      ],
+      "request": {
+        "method": "GET",
+        "url": {
+          "raw": "{{orderBaseUrl}}/api/v1/orders/demo-n-plus-1",
+          "host": ["{{orderBaseUrl}}"],
+          "path": ["api", "v1", "orders", "demo-n-plus-1"]
+        },
+        "description": "**What happens underneath:**\n1. `orderRepository.findAll()` runs **1** `SELECT * FROM orders`.\n2. Loop calls `order.getItems().size()` on each LAZY order -> triggers **N separate `SELECT * FROM order_items WHERE order_fk = ?`** queries!\n\nLook at `sqlQueriesExecuted` in the response JSON and check `docker logs order-service`."
+      }
+    },
+    {
+      "name": "03. [GOOD #1 - JOIN FETCH] Single SQL Query (sqlQueriesExecuted = 1)",
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "exec": [
+              "pm.test('200 OK', () => pm.response.to.have.status(200));",
+              "var json = pm.response.json();",
+              "console.log('[JOIN FETCH] ordersCount =', json.ordersCount, '| sqlQueriesExecuted =', json.sqlQueriesExecuted, '| durationMs =', json.durationMs);",
+              "pm.test('Executed strictly 1 SQL query', () => pm.expect(json.sqlQueriesExecuted).to.eql(1));"
+            ],
+            "type": "text/javascript"
+          }
+        }
+      ],
+      "request": {
+        "method": "GET",
+        "url": {
+          "raw": "{{orderBaseUrl}}/api/v1/orders/demo-optimized",
+          "host": ["{{orderBaseUrl}}"],
+          "path": ["api", "v1", "orders", "demo-optimized"]
+        },
+        "description": "**Fix #1 — JPQL `JOIN FETCH`:**\n`SELECT DISTINCT o FROM OrderEntity o LEFT JOIN FETCH o.items`\nLoads all orders AND their items in **1 SQL round-trip**. Best for non-paginated bounded fetches or single entities.\n\n*(Warning: Do NOT combine collection `JOIN FETCH` with `Pageable` — Hibernate 6 safety guard `fail_on_pagination_over_collection_fetch=true` in our `application.yml` prevents accidental in-memory OOM!)*"
+      }
+    },
+    {
+      "name": "04. [GOOD #2 - @EntityGraph] Named Fetch Plan (sqlQueriesExecuted = 1)",
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "exec": [
+              "pm.test('200 OK', () => pm.response.to.have.status(200));",
+              "var json = pm.response.json();",
+              "console.log('[@EntityGraph] ordersCount =', json.ordersCount, '| sqlQueriesExecuted =', json.sqlQueriesExecuted, '| durationMs =', json.durationMs);",
+              "pm.test('Executed strictly 1 SQL query', () => pm.expect(json.sqlQueriesExecuted).to.eql(1));"
+            ],
+            "type": "text/javascript"
+          }
+        }
+      ],
+      "request": {
+        "method": "GET",
+        "url": {
+          "raw": "{{orderBaseUrl}}/api/v1/orders/demo-entity-graph",
+          "host": ["{{orderBaseUrl}}"],
+          "path": ["api", "v1", "orders", "demo-entity-graph"]
+        },
+        "description": "**Fix #2 — JPA `@NamedEntityGraph` + `@EntityGraph(value = \"Order.withItems\", type = FETCH)`:**\nKeeps `OrderEntity.items` `FetchType.LAZY` globally across the app while telling Hibernate to eagerly fetch `items` ONLY for this repository method -> **1 SQL query**!"
+      }
+    },
+    {
+      "name": "05. [GOOD #3 - DTO Projection] Read-Only Speed King (1 SQL, 0 Entities!)",
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "exec": [
+              "pm.test('200 OK', () => pm.response.to.have.status(200));",
+              "var json = pm.response.json();",
+              "console.log('[DTO Projection] ordersCount =', json.ordersCount, '| sqlQueriesExecuted =', json.sqlQueriesExecuted, '| durationMs =', json.durationMs);",
+              "pm.test('Executed strictly 1 SQL query', () => pm.expect(json.sqlQueriesExecuted).to.eql(1));"
+            ],
+            "type": "text/javascript"
+          }
+        }
+      ],
+      "request": {
+        "method": "GET",
+        "url": {
+          "raw": "{{orderBaseUrl}}/api/v1/orders/demo-dto-projection",
+          "host": ["{{orderBaseUrl}}"],
+          "path": ["api", "v1", "orders", "demo-dto-projection"]
+        },
+        "description": "**Fix #3 — DTO Constructor Projection (`SELECT new OrderSummaryProjection(...)`):**\n#1 Industry choice for read-only grids, dashboards, and reports!\n- **1 SQL query** (`SELECT ... COUNT(i.id) ... GROUP BY ...`)\n- **0 Hibernate `@Entity` objects**, **0 dirty-checking snapshots**, lowest memory & GC!"
+      }
+    },
+    {
+      "name": "06. [GOOD #4 - Paginated 2-Step] True SQL LIMIT + No OOM (<= 3 Queries)",
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "exec": [
+              "pm.test('200 OK', () => pm.response.to.have.status(200));",
+              "var json = pm.response.json();",
+              "console.log('[2-Step Paged] pageOrders =', json.ordersCount, '| sqlQueriesExecuted =', json.sqlQueriesExecuted, '| durationMs =', json.durationMs);",
+              "pm.test('Returned requested page size <= 5', () => pm.expect(json.ordersCount).to.be.at.most(5));",
+              "pm.test('Constant SQL queries (<= 3) regardless of total DB rows', () => pm.expect(json.sqlQueriesExecuted).to.be.at.most(3));"
+            ],
+            "type": "text/javascript"
+          }
+        }
+      ],
+      "request": {
+        "method": "GET",
+        "url": {
+          "raw": "{{orderBaseUrl}}/api/v1/orders/demo-paged-optimized?page=0&size=5",
+          "host": ["{{orderBaseUrl}}"],
+          "path": ["api", "v1", "orders", "demo-paged-optimized"],
+          "query": [
+            { "key": "page", "value": "0" },
+            { "key": "size", "value": "5" }
+          ]
+        },
+        "description": "**Fix #4 — Safe Paginated Collection Fetch (2-Step IDs -> `JOIN FETCH IN`):**\n1. Query 1: `SELECT o.id FROM orders ORDER BY created_at DESC LIMIT 5` (true SQL pagination!)\n2. Query 2: `SELECT COUNT(*)` for page metadata\n3. Query 3: `SELECT DISTINCT o.*, i.* FROM orders o LEFT JOIN order_items i WHERE o.id IN (?, ?, ?, ?, ?)`\n\nEven with **1,000,000 orders**, query count stays constant (**<= 3**) with zero memory blowup!"
+      }
+    },
+    {
+      "name": "07. [BONUS - @BatchSize / default_batch_fetch_size=20] Product + Images Batch",
+      "request": {
+        "method": "GET",
+        "url": {
+          "raw": "{{productBaseUrl}}/api/v1/products/search?page=0&size=5",
+          "host": ["{{productBaseUrl}}"],
+          "path": ["api", "v1", "products", "search"],
+          "query": [
+            { "key": "page", "value": "0" },
+            { "key": "size", "value": "5" }
+          ]
+        },
+        "description": "**Fix #5 — Global `hibernate.default_batch_fetch_size: 20`:**\nInspect `docker logs product-service`: Hibernate runs `SELECT ... FROM products LIMIT 5`, `COUNT`, and **1 batched query** `SELECT ... FROM product_file_metadata WHERE product_fk IN (?, ...)` instead of `5` individual image queries!"
+      }
+    }
+  ]
+}

@@ -1,0 +1,30 @@
+# Maven build outputs
+target/
+**/target/
+.mvn/
+*.jar
+*.war
+*.ear
+*.class
+
+# Runtime uploads & logs
+uploads/
+**/uploads/
+*.log
+hs_err_pid*
+replay_pid*
+
+# IDEs & OS
+.idea/
+*.iml
+.vscode/
+.settings/
+.project
+.classpath
+.DS_Store
+Thumbs.db
+
+# Environment files
+.env
+.env.*
+!.env.example

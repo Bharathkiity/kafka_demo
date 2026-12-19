@@ -81,6 +81,13 @@ public class OrderController {
         return ResponseEntity.ok(orderService.getCustomerOrdersPaged(userId, pageable));
     }
 
+    @GetMapping("/search")
+    public ResponseEntity<Page<OrderResponse>> searchOrders(
+            @RequestParam String status,
+            @PageableDefault(size = 10, sort = "createdAt", direction = Sort.Direction.DESC) Pageable pageable) {
+        return ResponseEntity.ok(orderService.searchOrdersByStatus(status, pageable));
+    }
+
     @GetMapping("/outbox")
     public ResponseEntity<List<OutboxEventEntity>> getOutboxEvents() {
         return ResponseEntity.ok(orderService.getOutboxEvents());

@@ -1,0 +1,46 @@
+# UAT / Staging environment profile (activate via SPRING_PROFILES_ACTIVE=uat)
+spring:
+  data:
+    redis:
+      host: ${REDIS_HOST:redis}
+      port: ${REDIS_PORT:6379}
+  cloud:
+    gateway:
+      routes:
+        - id: auth-service
+          uri: ${AUTH_SERVICE_URL:http://auth-service:8185}
+          predicates:
+            - Path=/api/v1/auth/**, /api/v1/users/**
+        - id: product-service
+          uri: ${PRODUCT_SERVICE_URL:http://product-service:8186}
+          predicates:
+            - Path=/api/v1/products/**, /api/v1/categories/**
+        - id: cart-service
+          uri: ${CART_SERVICE_URL:http://cart-service:8187}
+          predicates:
+            - Path=/api/v1/cart/**
+        - id: order-service
+          uri: ${ORDER_SERVICE_URL:http://order-service:8181}
+          predicates:
+            - Path=/api/v1/orders/**, /api/orders/**
+        - id: inventory-service
+          uri: ${INVENTORY_SERVICE_URL:http://inventory-service:8182}
+          predicates:
+            - Path=/api/v1/inventory/**, /api/inventory/**
+        - id: notification-service
+          uri: ${NOTIFICATION_SERVICE_URL:http://notification-service:8183}
+          predicates:
+            - Path=/api/v1/notifications/**, /api/notifications/**
+        - id: payment-service
+          uri: ${PAYMENT_SERVICE_URL:http://payment-service:8184}
+          predicates:
+            - Path=/api/v1/payments/**, /api/payments/**
+
+app:
+  rate-limit:
+    requests-per-second: ${RATE_LIMIT_RPS:150}
+
+management:
+  endpoint:
+    health:
+      show-details: when_authorized

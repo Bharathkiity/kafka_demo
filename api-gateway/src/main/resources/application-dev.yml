@@ -1,0 +1,17 @@
+# DEV environment profile (activate via SPRING_PROFILES_ACTIVE=dev)
+app:
+  rate-limit:
+    requests-per-second: ${RATE_LIMIT_RPS:50}
+
+management:
+  endpoint:
+    health:
+      show-details: always
+  endpoints:
+    web:
+      exposure:
+        include: health,info,gateway,prometheus
+
+logging:
+  level:
+    org.springframework.cloud.gateway: INFO

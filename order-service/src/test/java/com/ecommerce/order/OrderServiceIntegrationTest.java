@@ -231,6 +231,40 @@ class OrderServiceIntegrationTest {
                 .containsAll(java.util.List.of("ORDER_CREATED", "ORDER_CANCELLED", "RELEASE_STOCK")));
     }
 
+    @Test
+    void searchOrdersByStatusSupportsCaseInsensitivePaginationAndRejectsInvalidStatus() throws Exception {
+        restTemplate.postForEntity("/api/v1/orders", new CreateOrderRequest("LAPTOP-101", 1, null), OrderResponse.class);
+        ResponseEntity<OrderResponse> toCancel = restTemplate.postForEntity(
+                "/api/v1/orders", new CreateOrderRequest("MOUSE-202", 2, null), OrderResponse.class);
+        restTemplate.postForEntity(
+                "/api/v1/orders/" + toCancel.getBody().orderId() + "/cancel?reason=SupportTest",
+                null,
+                OrderResponse.class
+        );
+
+        ResponseEntity<String> validSearch = restTemplate.getForEntity(
+                "/api/v1/orders/search?status=cancelled&page=0&size=500",
+                String.class
+        );
+        assertThat(validSearch.getStatusCode()).isEqualTo(HttpStatus.OK);
+        JsonNode validJson = objectMapper.readTree(validSearch.getBody());
+        assertThat(validJson.get("content").size()).isEqualTo(1);
+        assertThat(validJson.get("content").get(0).get("status").asText()).isEqualTo("CANCELLED");
+        assertThat(validJson.get("pageable").get("pageSize").asInt()).isEqualTo(50);
+
+        ResponseEntity<String> blankStatus = restTemplate.getForEntity(
+                "/api/v1/orders/search?status=   ",
+                String.class
+        );
+        assertThat(blankStatus.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+
+        ResponseEntity<String> unsupportedStatus = restTemplate.getForEntity(
+                "/api/v1/orders/search?status=INVALID_XYZ",
+                String.class
+        );
+        assertThat(unsupportedStatus.getStatusCode()).isEqualTo(HttpStatus.BAD_REQUEST);
+    }
+
     private ConsumerRecord<String, String> waitForTopicRecord(
             Consumer<String, String> consumer, String topic, String key, String expectedEventType) throws Exception {
         long deadline = System.currentTimeMillis() + 8000;

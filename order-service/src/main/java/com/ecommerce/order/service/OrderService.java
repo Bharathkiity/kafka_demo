@@ -27,12 +27,16 @@ import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 
 @Service
 @RequiredArgsConstructor
 @Slf4j
 public class OrderService {
+
+        private static final Set<String> ALLOWED_STATUSES = Set.of(
+                        "PAYMENT_PENDING", "INVENTORY_PENDING", "CONFIRMED", "CANCELLED");
 
         private static final Map<String, BigDecimal> DEFAULT_PRICES = Map.of(
                         "LAPTOP-101", new BigDecimal("1000.00"),
@@ -231,9 +235,6 @@ public class OrderService {
                 return outboxService.findAllOutboxEvents();
         }
 
-        private static final Set<String> ALLOWED_STATUSES = Set.of(
-                        "PAYMENT_PENDING", "INVENTORY_PENDING", "CONFIRMED", "CANCELLED");
-
         @Transactional(readOnly = true)
         public Page<OrderResponse> searchOrdersByStatus(String status, Pageable pageable) {
                 if (status == null || status.isBlank()) {
@@ -243,9 +244,10 @@ public class OrderService {
                 if (!ALLOWED_STATUSES.contains(normalized)) {
                         throw new IllegalArgumentException("Unsupported order status: " + status);
                 }
+                int boundedSize = Math.min(Math.max(pageable.getPageSize(), 1), 50);
                 Pageable bounded = PageRequest.of(
                                 pageable.getPageNumber(),
-                                Math.min(pageable.getPageSize(), 50),
+                                boundedSize,
                                 pageable.getSort());
                 return orderRepository.findByStatus(normalized, bounded)
                                 .map(order -> OrderResponse.from(order, null));

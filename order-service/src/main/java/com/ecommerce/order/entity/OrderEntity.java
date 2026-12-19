@@ -25,15 +25,14 @@ import java.util.List;
 /**
  * Order entity stored in order_db.orders.
  * Tracks Saga status transitions:
- *   PAYMENT_PENDING -> INVENTORY_PENDING -> CONFIRMED
- *                  \-> CANCELLED (on payment failure OR stock failure compensation)
+ * PAYMENT_PENDING -> INVENTORY_PENDING -> CONFIRMED
+ * \-> CANCELLED (on payment failure OR stock failure compensation)
  */
 @Entity
-@Table(name = "orders")
-@NamedEntityGraph(
-        name = "Order.withItems",
-        attributeNodes = @NamedAttributeNode("items")
-)
+@Table(name = "orders", indexes = {
+        @Index(name = "idx_orders_status_created", columnList = "status, created_at")
+})
+@NamedEntityGraph(name = "Order.withItems", attributeNodes = @NamedAttributeNode("items"))
 @Getter
 @Setter
 @NoArgsConstructor
@@ -87,7 +86,8 @@ public class OrderEntity {
     private Instant createdAt;
 
     /**
-     * Intentionally LAZY to demonstrate the N+1 query problem vs JOIN FETCH in OrderController.
+     * Intentionally LAZY to demonstrate the N+1 query problem vs JOIN FETCH in
+     * OrderController.
      */
     @OneToMany(mappedBy = "order", cascade = CascadeType.ALL, orphanRemoval = true, fetch = FetchType.LAZY)
     @Builder.Default

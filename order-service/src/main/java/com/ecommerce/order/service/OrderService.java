@@ -85,9 +85,11 @@ public class OrderService {
                 String eventId = "EVT-" + UUID.randomUUID().toString().substring(0, 8).toUpperCase();
                 Instant now = Instant.now();
 
+                String productId = request.productId().trim().toUpperCase();
+
                 BigDecimal unitPrice = request.unitPrice() != null
                                 ? request.unitPrice()
-                                : DEFAULT_PRICES.getOrDefault(request.productId(), new BigDecimal("100.00"));
+                                : DEFAULT_PRICES.getOrDefault(productId, new BigDecimal("100.00"));
                 BigDecimal totalAmount = unitPrice.multiply(BigDecimal.valueOf(request.quantity()));
 
                 OrderEntity order = OrderEntity.builder()
@@ -97,7 +99,7 @@ public class OrderService {
                                                 ? idempotencyKey.trim()
                                                 : null)
                                 .eventId(eventId)
-                                .productId(request.productId())
+                                .productId(productId)
                                 .quantity(request.quantity())
                                 .amount(totalAmount)
                                 .status("PAYMENT_PENDING")
@@ -106,7 +108,7 @@ public class OrderService {
                                 .build();
 
                 order.addItem(OrderItemEntity.builder()
-                                .productId(request.productId())
+                                .productId(productId)
                                 .quantity(request.quantity())
                                 .unitPrice(unitPrice)
                                 .build());
@@ -117,7 +119,7 @@ public class OrderService {
                                 eventId,
                                 orderId,
                                 resolvedUserId,
-                                request.productId(),
+                                productId,
                                 request.quantity(),
                                 totalAmount,
                                 "ORDER_CREATED",
